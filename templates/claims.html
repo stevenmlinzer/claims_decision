@@ -127,6 +127,17 @@
         font: inherit;
         cursor: pointer;
       }
+      .claim-action {
+        display: flex;
+        justify-content: flex-end;
+        padding: 0 22px 14px;
+      }
+      .claim-action button:disabled {
+        background: #e4eae8;
+        color: #586d67;
+        cursor: not-allowed;
+        font-size: 13px;
+      }
       .item {
         display: block;
         text-decoration: none;
@@ -249,6 +260,7 @@
       <a class="nav active" href="/claims">Claims backlog</a>
       <a class="nav" href="/members">Members &amp; policies</a>
       <a class="nav" href="/">Home</a>
+      <form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>
     </aside>
     <main>
       <div class="top">
@@ -279,6 +291,9 @@
               />
               <button type="submit">Search</button>
             </form>
+            <p class="muted" style="padding: 0 22px;">
+              First-decision analysis is {{ "available" if first_decision_enabled else "not configured or enabled" }}.
+            </p>
             {% for claim in claims %}
             <a
               class="item {% if selected and selected.id == claim.id %}active{% endif %}"
@@ -296,6 +311,19 @@
                 '%.2f'|format(claim.total_claim_amt) }}{% endif %}
               </span>
             </a>
+            <div class="claim-action">
+              <button
+                type="button"
+                {% if not first_decision_enabled %}disabled{% endif %}
+                data-claim-id="{{ claim.id }}"
+                class="run-decision"
+                title="{{ 'Run a preliminary analysis' if first_decision_enabled else 'First-decision analysis is not configured or enabled' }}"
+                aria-label="Run first-decision analysis for claim {{ claim.id }}"
+              >
+                Run first decision
+              </button>
+            </div>
+            <div class="decision-result" id="decision-{{ claim.id }}" role="status" aria-live="polite" style="margin: 0 22px 14px; white-space: pre-wrap;"></div>
             {% else %}
             <div class="empty">No claims found.</div>
             {% endfor %}
@@ -424,7 +452,7 @@
                 <h4>Supporting documentation &amp; evidence</h4>
                 {% for e in evidence %}
                 <div class="card">
-                  <strong>{{ e.evidence_type }}</strong>
+                  <strong><a class="link" href="/claims/{{ selected.id }}/evidence/{{ e.id }}">Evidence #{{ e.id }} · {{ e.evidence_type }}</a></strong>
                   {% if e.evd_relation %} · {{ e.evd_relation }}{% endif %}
                   <br />
                   {{ e.evidence_description or 'No description' }}{% if
@@ -438,9 +466,20 @@
                 {% endfor %}
               </div>
               <div class="section">
+                <h4>Documents</h4>
+                {% for doc in documents %}
+                <div class="card">
+                  <a class="link" href="/claims/{{ selected.id }}/documents/{{ doc.id }}" target="_blank" rel="noopener noreferrer">Document #{{ doc.id }} · {{ doc.file_name }}</a>
+                  <br /><span class="muted">{{ doc.document_type }}{% if doc.evidence_id %} · Evidence #{{ doc.evidence_id }}{% endif %}{% if doc.damage_id %} · Damage #{{ doc.damage_id }}{% endif %}</span>
+                </div>
+                {% else %}
+                <p class="muted">No documents recorded.</p>
+                {% endfor %}
+              </div>
+              <div class="section">
                 <div class="notice">
-                  First-decision analysis is not connected yet. A human reviewer
-                  must assess coverage using the policy and claim evidence.
+                  First-decision assessments are preliminary. A human reviewer
+                  must make the final coverage decision.
                 </div>
               </div>
             </div>
@@ -451,5 +490,58 @@
         </div>
       </div>
     </main>
+    <script>
+      function showReferenceText(element, text, claimId) {
+        element.replaceChildren();
+        const pattern = /\b(evidence|document):(\d+)\b/g;
+        let last = 0;
+        for (const match of text.matchAll(pattern)) {
+          element.appendChild(document.createTextNode(text.slice(last, match.index)));
+          const link = document.createElement('a');
+          link.textContent = match[0];
+          link.href = `/claims/${encodeURIComponent(claimId)}/${match[1] === 'evidence' ? 'evidence' : 'documents'}/${match[2]}`;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.className = 'link';
+          element.appendChild(link);
+          last = match.index + match[0].length;
+        }
+        element.appendChild(document.createTextNode(text.slice(last)));
+      }
+      function showAssessment(element, data) {
+        const label = {cover:'Cover', do_not_cover:'Flag for refusal', refer_for_human_review:'Refer for human review'}[data.recommendation] || data.recommendation;
+        const isLegacy = data.assessment_version !== 'extractive-v2';
+        const warning = isLegacy ? 'Earlier assessment: its generated narrative may incorrectly claim that coverage was confirmed. No claim-to-policy link was verified. Treat it as unverified and rerun or review manually.\n\n' : '';
+        const excerpts = (data.evidence_excerpts || []).map(item => `${item.source_id}: “${item.quote}”`).join('\n');
+        const legacyDetails = isLegacy ? `\nEarlier supporting evidence: ${(data.supporting_evidence || []).join('; ') || 'None identified'}\nEarlier conflicting evidence: ${(data.conflicting_evidence || []).join('; ') || 'None identified'}\n` : '';
+        const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}\n\nSource excerpts (not independently verified):\n${excerpts || 'No verified excerpts available'}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nSources: ${(data.evidence_references || []).join(', ') || 'None'}\nConfidence: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
+        showReferenceText(element, text, data.claim_id);
+      }
+      document.querySelectorAll('.run-decision').forEach((button) => {
+        button.addEventListener('click', async () => {
+          const result = document.getElementById(`decision-${button.dataset.claimId}`);
+          button.disabled = true;
+          result.textContent = 'Running first-decision analysis…';
+          try {
+            const response = await fetch(`/claims/${button.dataset.claimId}/first-decision`, { method: 'POST' });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.detail || 'The assessment could not be completed.');
+            showAssessment(result, data);
+          } catch (error) {
+            result.textContent = error.message || 'The assessment could not be completed.';
+          } finally { button.disabled = false; }
+        });
+      });
+      {% if selected %}
+      (async () => {
+        const result = document.getElementById('decision-{{ selected.id }}');
+        if (!result) return;
+        try {
+          const response = await fetch('/claims/{{ selected.id }}/latest-assessment');
+          if (response.ok) showAssessment(result, await response.json());
+        } catch (_) { /* The selected claim remains usable if history is unavailable. */ }
+      })();
+      {% endif %}
+    </script>
   </body>
 </html>

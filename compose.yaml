@@ -2,7 +2,7 @@ services:
   web:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./main.py:/app/main.py:ro
     command:
@@ -12,7 +12,7 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-      - --reload
+      - --no-access-log
     restart: unless-stopped
     logging:
       driver: json-file
@@ -25,6 +25,15 @@ services:
       PGDATABASE: capstone
       PGUSER: capstone
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID:-}
+      COGNITO_CLIENT_SECRET: ${COGNITO_CLIENT_SECRET:-}
+      COGNITO_ISSUER: ${COGNITO_ISSUER:-}
+      COGNITO_DOMAIN: ${COGNITO_DOMAIN:-}
+      AUTH_SESSION_SECRET: ${AUTH_SESSION_SECRET:-}
+      COGNITO_CALLBACK_URL: ${COGNITO_CALLBACK_URL:-http://127.0.0.1:8000/auth/callback}
+      FIRST_DECISION_ENABLED: ${FIRST_DECISION_ENABLED:-false}
   db:
     image: postgres:17
     restart: unless-stopped

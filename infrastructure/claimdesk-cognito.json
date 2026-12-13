@@ -1,0 +1,58 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Development Cognito user pool and confidential web app client for Claimdesk over an SSH localhost tunnel.",
+  "Resources": {
+    "ClaimdeskUserPool": {
+      "Type": "AWS::Cognito::UserPool",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "UserPoolName": "claimdesk-development",
+        "UsernameAttributes": ["email"],
+        "AutoVerifiedAttributes": ["email"],
+        "AdminCreateUserConfig": {"AllowAdminCreateUserOnly": true},
+        "MfaConfiguration": "OPTIONAL",
+        "EnabledMfas": ["SOFTWARE_TOKEN_MFA"],
+        "Policies": {"PasswordPolicy": {"MinimumLength": 12, "RequireLowercase": true, "RequireUppercase": true, "RequireNumbers": true, "RequireSymbols": true}}
+      }
+    },
+    "ClaimdeskWebClient": {
+      "Type": "AWS::Cognito::UserPoolClient",
+      "Properties": {
+        "UserPoolId": {"Ref": "ClaimdeskUserPool"},
+        "ClientName": "claimdesk-localhost-web",
+        "GenerateSecret": true,
+        "AllowedOAuthFlowsUserPoolClient": true,
+        "AllowedOAuthFlows": ["code"],
+        "AllowedOAuthScopes": ["openid", "email"],
+        "SupportedIdentityProviders": ["COGNITO"],
+        "CallbackURLs": ["http://localhost:8000/auth/callback", "http://127.0.0.1:8000/auth/callback"],
+        "LogoutURLs": ["http://localhost:8000/", "http://127.0.0.1:8000/"],
+        "PreventUserExistenceErrors": "ENABLED",
+        "EnableTokenRevocation": true
+      }
+    },
+    "ClaimdeskDomain": {
+      "Type": "AWS::Cognito::UserPoolDomain",
+      "Properties": {
+        "Domain": {"Fn::Sub": "claimdesk-${AWS::AccountId}-${AWS::Region}"},
+        "ManagedLoginVersion": 2,
+        "UserPoolId": {"Ref": "ClaimdeskUserPool"}
+      }
+    },
+    "ClaimdeskBranding": {
+      "Type": "AWS::Cognito::ManagedLoginBranding",
+      "Properties": {
+        "ClientId": {"Ref": "ClaimdeskWebClient"},
+        "UserPoolId": {"Ref": "ClaimdeskUserPool"},
+        "UseCognitoProvidedValues": true
+      }
+    }
+  },
+  "Outputs": {
+    "UserPoolId": {"Value": {"Ref": "ClaimdeskUserPool"}},
+    "AppClientId": {"Value": {"Ref": "ClaimdeskWebClient"}},
+    "Issuer": {"Value": {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${ClaimdeskUserPool}"}},
+    "LoginDomain": {"Value": {"Fn::Sub": "https://claimdesk-${AWS::AccountId}-${AWS::Region}.auth.${AWS::Region}.amazoncognito.com"}}
+  }
+}

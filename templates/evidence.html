@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evidence #{{ evidence.id }} · Claim #{{ claim_id }}</title>
+  <style>
+    body { margin: 0; background: #f3f6f7; color: #23343d; font: 16px system-ui, sans-serif; }
+    main { max-width: 780px; margin: 36px auto; padding: 0 20px; }
+    a { color: #246f58; } .card { background: white; border: 1px solid #e0e8e7; border-radius: 12px; padding: 24px; margin-top: 20px; }
+    h1 { font-size: 26px; } dt { color: #71838a; margin-top: 18px; font-size: 14px; } dd { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; } li { margin: 12px 0; }
+  </style>
+</head>
+<body><main>
+  <a href="/claims?claim_id={{ claim_id }}">Back to claim #{{ claim_id }}</a>
+  <div class="card"><h1>Evidence #{{ evidence.id }}</h1>
+    <dl>
+      <dt>Type</dt><dd>{{ evidence.evidence_type }}</dd>
+      <dt>Account</dt><dd>{{ evidence.evidence_description or 'Not recorded' }}</dd>
+      <dt>Person</dt><dd>{{ evidence.evd_full_name or 'Not recorded' }}</dd>
+      <dt>Relationship</dt><dd>{{ evidence.evd_relation or 'Not recorded' }}</dd>
+      <dt>Conditions</dt><dd>{{ evidence.evidence_conditions or 'Not recorded' }}</dd>
+      <dt>Incident date</dt><dd>{{ evidence.evd_incident_datetime or 'Not recorded' }}</dd>
+      <dt>Date gathered</dt><dd>{{ evidence.evd_gather_date or 'Not recorded' }}</dd>
+    </dl>
+  </div>
+  <div class="card"><h2>Related documents</h2>
+    {% if documents %}<ul>{% for doc in documents %}
+      <li><a href="/claims/{{ claim_id }}/documents/{{ doc.id }}" target="_blank" rel="noopener noreferrer">Document #{{ doc.id }} · {{ doc.file_name }}</a> ({{ doc.document_type }})</li>
+    {% endfor %}</ul>{% else %}<p>No documents are linked to this evidence.</p>{% endif %}
+  </div>
+</main></body></html>
