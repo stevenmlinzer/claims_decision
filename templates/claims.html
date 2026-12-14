@@ -452,7 +452,7 @@
                 <h4>Supporting documentation &amp; evidence</h4>
                 {% for e in evidence %}
                 <div class="card">
-                  <strong><a class="link" href="/claims/{{ selected.id }}/evidence/{{ e.id }}">Evidence #{{ e.id }} · {{ e.evidence_type }}</a></strong>
+                  <strong><a class="link" href="/claims/{{ selected.id }}/evidence/{{ e.id }}">Evidence #{{ e.id }} · {{ e.evidence_type }}</a></strong>{% if e.evidence_type|lower|trim|replace(' ', '_')|replace('-', '_') == 'police_report' %}<br /><a class="link" href="/claims/{{ selected.id }}/evidence/{{ e.id }}#police-review">Review police investigation</a>{% endif %}
                   {% if e.evd_relation %} · {{ e.evd_relation }}{% endif %}
                   <br />
                   {{ e.evidence_description or 'No description' }}{% if
@@ -476,11 +476,39 @@
                 <p class="muted">No documents recorded.</p>
                 {% endfor %}
               </div>
-              <div class="section">
-                <div class="notice">
-                  First-decision assessments are preliminary. A human reviewer
-                  must make the final coverage decision.
-                </div>
+              <div class="section" id="human-final-review">
+                <h4>Human coverage decision</h4>
+                <div class="notice">A designated reviewer makes the final coverage decision. A police-investigation approval is a separate action.</div>
+                {% if final_review.history %}
+                  {% set decision = final_review.history[0] %}
+                  <p><strong>Last recorded decision: {{ 'Cover' if decision.decision == 'cover' else 'Do not cover' }}</strong><br />
+                  <span class="muted">{{ decision.reviewer_email or decision.reviewer_sub }} · {{ decision.decided_at }} · Assessment #{{ decision.assessment_id }}</span></p>
+                  {% if decision.note %}<p>{{ decision.note }}</p>{% endif %}
+                  {% if final_review.has_changed %}<div class="notice">The claim information, assessment, evidence, or police review has changed since this decision was recorded. A reviewer should examine the changes.</div>{% endif %}
+                {% else %}<p>No final coverage decision has been recorded.</p>{% endif %}
+                {% if final_review.assessment %}
+                  <p><strong>Latest first-decision assessment #{{ final_review.assessment.id }}</strong> · {{ final_review.assessment.recommendation|replace('_', ' ') }}<br /><span class="muted">{{ final_review.assessment.assessed_at }}</span></p>
+                  {% if final_review.assessment_current %}<p>{{ final_review.assessment.explanation }}</p>{% else %}<div class="notice">This earlier assessment may contain unreliable coverage wording. Run a current first-decision assessment before recording a final decision.</div>{% endif %}
+                  {% if final_review.reports %}
+                    <p><strong>Police investigations</strong></p>
+                    {% for report in final_review.reports %}
+                    {% if report.evidence_id is defined %}<p><a class="link" href="/claims/{{ selected.id }}/evidence/{{ report.evidence_id }}#police-review">Evidence #{{ report.evidence_id }}</a> · {{ {'approved':'Approved','pending':'Awaiting review','withdrawn':'Approval withdrawn','changed':'Changed since approval — review required'}[report.status] }}</p>{% else %}<p><a class="link" href="/claims/{{ selected.id }}/documents/{{ report.document_id }}">Police document #{{ report.document_id }}</a> · Must be linked to a police report before review.</p>{% endif %}
+                    {% endfor %}
+                  {% else %}<p class="muted">No police reports are linked to this claim.</p>{% endif %}
+                  {% if not final_review.can_review %}<p class="muted">Only designated reviewers may record a final decision. If you were recently added to the reviewer group, sign out and sign in again.</p>
+                  {% elif not final_review.assessment_current %}<p>Run a current first-decision assessment to continue.</p>
+                  {% elif not final_review.reports_approved %}<div class="notice">Every police report on this claim must have a current reviewer approval before a final coverage decision can be recorded.</div>
+                  {% else %}
+                    <label for="final-note">Decision note (optional, up to 2,000 characters)</label><br />
+                    <textarea id="final-note" maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
+                    <p><label><input type="checkbox" id="final-ack" /> I have reviewed the assessment, evidence, applicable policy, and police approvals, and I am recording a final coverage decision.</label></p>
+                    <p><button type="button" class="final-coverage-action" data-decision="cover">Record final decision: Cover</button> <button type="button" class="final-coverage-action" data-decision="do_not_cover">Record final decision: Do not cover</button></p>
+                    <p id="final-message" role="alert"></p>
+                  {% endif %}
+                {% else %}<p>Run the first-decision assessment before recording a final coverage decision.</p>{% endif %}
+                {% if final_review.history|length > 1 %}
+                  <details><summary>Earlier coverage decisions</summary>{% for item in final_review.history[1:] %}<p>{{ 'Cover' if item.decision == 'cover' else 'Do not cover' }} · {{ item.reviewer_email or item.reviewer_sub }} · {{ item.decided_at }} · Assessment #{{ item.assessment_id }}{% if item.note %}<br />{{ item.note }}{% endif %}</p>{% endfor %}</details>
+                {% endif %}
               </div>
             </div>
             {% else %}
@@ -491,6 +519,26 @@
       </div>
     </main>
     <script>
+      {% if selected and final_review and final_review.assessment and final_review.assessment_current and final_review.can_review and final_review.reports_approved %}
+      document.querySelectorAll('.final-coverage-action').forEach((button) => button.addEventListener('click', async () => {
+        const message = document.getElementById('final-message');
+        const buttons = document.querySelectorAll('.final-coverage-action');
+        if (!document.getElementById('final-ack').checked) { message.textContent = 'Please confirm that you reviewed the claim before recording a final decision.'; return; }
+        message.textContent = '';
+        buttons.forEach(item => item.disabled = true);
+        try {
+          const response = await fetch('/claims/{{ selected.id }}/final-decision', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({decision: button.dataset.decision, assessment_id: {{ final_review.assessment.id }},
+              expected_fingerprint: {{ final_review.fingerprint | tojson }}, acknowledged: true, note: document.getElementById('final-note').value})
+          });
+          if (response.ok) { window.location.reload(); return; }
+          const body = await response.json().catch(() => ({}));
+          message.textContent = typeof body.detail === 'string' ? body.detail : 'Unable to save the decision. Please try again.';
+        } catch (error) { message.textContent = 'Unable to save the decision. Please try again.'; }
+        buttons.forEach(item => item.disabled = false);
+      }));
+      {% endif %}
       function showReferenceText(element, text, claimId) {
         element.replaceChildren();
         const pattern = /\b(evidence|document):(\d+)\b/g;
@@ -527,6 +575,7 @@
             const data = await response.json();
             if (!response.ok) throw new Error(data.detail || 'The assessment could not be completed.');
             showAssessment(result, data);
+            {% if selected %}if (button.dataset.claimId === '{{ selected.id }}') { window.location.reload(); return; }{% endif %}
           } catch (error) {
             result.textContent = error.message || 'The assessment could not be completed.';
           } finally { button.disabled = false; }

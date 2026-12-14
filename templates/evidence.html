@@ -8,7 +8,11 @@
     body { margin: 0; background: #f3f6f7; color: #23343d; font: 16px system-ui, sans-serif; }
     main { max-width: 780px; margin: 36px auto; padding: 0 20px; }
     a { color: #246f58; } .card { background: white; border: 1px solid #e0e8e7; border-radius: 12px; padding: 24px; margin-top: 20px; }
-    h1 { font-size: 26px; } dt { color: #71838a; margin-top: 18px; font-size: 14px; } dd { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; } li { margin: 12px 0; }
+    h1 { font-size: 26px; }
+    .review-status { font-weight: 650; } .helper { color: #52666d; line-height: 1.5; }
+    textarea { width: 100%; box-sizing: border-box; min-height: 76px; padding: 10px; border: 1px solid #9caeb1; border-radius: 6px; font: inherit; }
+    button { background: #246f58; color: white; border: 0; border-radius: 6px; padding: 10px 16px; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: not-allowed; } .error { color: #a32121; } .history-item { border-top: 1px solid #e0e8e7; padding-top: 8px; } dt { color: #71838a; margin-top: 18px; font-size: 14px; } dd { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; } li { margin: 12px 0; }
   </style>
 </head>
 <body><main>
@@ -29,4 +33,48 @@
       <li><a href="/claims/{{ claim_id }}/documents/{{ doc.id }}" target="_blank" rel="noopener noreferrer">Document #{{ doc.id }} · {{ doc.file_name }}</a> ({{ doc.document_type }})</li>
     {% endfor %}</ul>{% else %}<p>No documents are linked to this evidence.</p>{% endif %}
   </div>
+  {% if review %}
+  <section class="card" id="police-review" aria-labelledby="review-title">
+    <h2 id="review-title">Police investigation review</h2>
+    {% if review.status == 'approved' %}<p class="review-status">Status: Approved</p>
+    {% elif review.status == 'changed' %}<p class="review-status">Status: Changed since approval — review required</p>
+    {% elif review.status == 'withdrawn' %}<p class="review-status">Status: Approval withdrawn</p>
+    {% else %}<p class="review-status">Status: Awaiting review</p>{% endif %}
+    <p class="helper">Review the account above and all related documents before approving. Approval applies to this version of this police report and its linked documents; it is not a final coverage decision. If the report or its linked documents change, it must be reviewed again.</p>
+    {% if review.can_review %}
+      {% if review.has_content %}
+      <label for="review-note">Review note (optional, up to 2,000 characters)</label>
+      <textarea id="review-note" maxlength="2000"></textarea>
+      <p><button type="button" id="review-action" data-action="{% if review.status == 'approved' %}withdraw{% else %}approve{% endif %}">{% if review.status == 'approved' %}Withdraw approval{% else %}Approve investigation{% endif %}</button></p>
+      <p id="review-message" class="error" role="alert"></p>
+      {% else %}<p class="helper">A report account or linked document is required before approval.</p>{% endif %}
+    {% else %}<p class="helper">Only designated police investigation reviewers can approve or withdraw approval. If you were recently added to the reviewer group, sign out and sign in again.</p>{% endif %}
+    {% if review.history %}
+    <h3>Review history</h3>
+    {% for event in review.history %}
+      <div class="history-item"><p><strong>{{ 'Approved' if event.action == 'approved' else 'Approval withdrawn' }}</strong> by {{ event.reviewer_email or event.reviewer_sub }} · {{ event.reviewed_at }}{% if event.evidence_fingerprint != review.fingerprint %} · Earlier report version{% endif %}</p>{% if event.note %}<p>{{ event.note }}</p>{% endif %}</div>
+    {% endfor %}
+    {% endif %}
+  </section>
+  {% if review.can_review and review.has_content %}
+  <script>
+    const button = document.getElementById('review-action');
+    button.addEventListener('click', async () => {
+      const message = document.getElementById('review-message');
+      message.textContent = '';
+      button.disabled = true;
+      try {
+        const response = await fetch('/claims/{{ claim_id }}/evidence/{{ evidence.id }}/police-review', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: button.dataset.action, expected_fingerprint: {{ review.fingerprint | tojson }}, note: document.getElementById('review-note').value})
+        });
+        if (response.ok) { window.location.reload(); return; }
+        const body = await response.json().catch(() => ({}));
+        message.textContent = typeof body.detail === 'string' ? body.detail : 'Unable to save review. Please try again.';
+      } catch (error) { message.textContent = 'Unable to save review. Please try again.'; }
+      button.disabled = false;
+    });
+  </script>
+  {% endif %}
+  {% endif %}
 </main></body></html>

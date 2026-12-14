@@ -1,0 +1,18 @@
+{
+  "scope": "Calendar-date check only, not a final coverage decision. Fixture claim timestamps are Pacific local wall times.",
+  "timezone": "America/Los_Angeles",
+  "scenarios": {
+    "date_start_day_early": {"member_id": -951001, "expected_date_result": "within_period"},
+    "date_end_day_late": {"member_id": -951002, "expected_date_result": "within_period"},
+    "date_before_start": {"member_id": -951003, "expected_date_result": "outside_period"},
+    "date_after_end": {"member_id": -951004, "expected_date_result": "outside_period"},
+    "date_summer_utc_rollover": {"member_id": -951005, "expected_date_result": "within_period", "source_utc": "2025-07-01T06:30:00Z"},
+    "date_winter_utc_rollover": {"member_id": -951006, "expected_date_result": "outside_period", "source_utc": "2025-01-01T07:30:00Z"},
+    "date_spring_nonexistent_time": {"member_id": -951007, "expected_date_result": "within_period", "local_time_quality": "nonexistent"},
+    "date_fall_ambiguous_time": {"member_id": -951008, "expected_date_result": "within_period", "local_time_quality": "ambiguous"},
+    "date_missing_start": {"member_id": -951009, "expected_date_result": "missing_coverage_dates"},
+    "date_missing_end": {"member_id": -951010, "expected_date_result": "missing_coverage_dates"},
+    "date_single_day": {"member_id": -951011, "expected_date_result": "within_period"},
+    "date_leap_day_end": {"member_id": -951012, "expected_date_result": "within_period"}
+  }
+}

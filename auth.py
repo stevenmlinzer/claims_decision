@@ -87,7 +87,11 @@ async def callback(request: Request):
         if expires <= time.time():
             raise ValueError('Expired authentication')
         request.session.clear()
-        request.session['user'] = {'sub': user['sub'], 'expires_at': expires}
+        groups = user.get('cognito:groups')
+        if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+            groups = []
+        request.session['user'] = {'sub': user['sub'], 'expires_at': expires,
+                                   'groups': groups, 'email': user.get('email')}
         return RedirectResponse('/claims', status_code=303)
     except Exception:
         request.session.clear()

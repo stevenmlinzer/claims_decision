@@ -1,10 +1,17 @@
 import logging
 import os
+import hmac
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, Response
 from fastapi import HTTPException, Query, Request
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+
+from police_review import (can_review, is_police_report, report_fingerprint, review_status,
+                           claim_police_status, claim_review_fingerprint, claim_source_fingerprint)
+from psycopg.types.json import Jsonb
 
 import psycopg
 from psycopg.rows import dict_row
@@ -141,6 +148,7 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                 LIMIT %s OFFSET %s''', (*params, page_size, (page - 1) * page_size)).fetchall()
             selected = None
             matches, policies, damage, evidence, documents = [], [], [], [], []
+            final_review = None
             if claim_id is None and rows:
                 claim_id = rows[0]['id']
             if claim_id is not None:
@@ -157,12 +165,24 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                     damage = conn.execute('SELECT * FROM claims.claim_damage WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     documents = conn.execute('SELECT id, document_type, file_name, content_type, evidence_id, damage_id FROM claims.claim_document WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
+                    assessment = conn.execute('''SELECT id, recommendation, certainty_score, explanation, information_considered, assessed_at
+                        FROM claims.claim_assessment WHERE claim_id=%s ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
+                    reports = claim_police_status(conn, claim_id)
+                    final_history = conn.execute('''SELECT id, assessment_id, decision, reviewer_sub, reviewer_email,
+                        note, review_fingerprint, decided_at FROM claims.claim_final_decision
+                        WHERE claim_id=%s ORDER BY id DESC LIMIT 20''', (claim_id,)).fetchall()
+                    fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id)) if assessment else None
+                    final_review = {'assessment': assessment, 'reports': reports, 'history': final_history,
+                                    'assessment_current': bool(assessment and (assessment['information_considered'] or {}).get('assessment_version') == 'extractive-v2'),
+                                    'fingerprint': fingerprint, 'can_review': can_review(request.session),
+                                    'reports_approved': all(item['status'] == 'approved' for item in reports),
+                                    'has_changed': bool(final_history and final_history[0]['review_fingerprint'] != fingerprint)}
     except psycopg.Error:
         logger.exception('Unable to load claims backlog')
         raise HTTPException(status_code=503, detail='Database temporarily unavailable') from None
     return templates.TemplateResponse(request=request, name='claims.html', context={
         'claims': rows, 'selected': selected, 'matches': matches, 'policies': policies,
-        'damage': damage, 'evidence': evidence, 'documents': documents, 'q': search, 'page': page,
+        'damage': damage, 'evidence': evidence, 'documents': documents, 'final_review': final_review, 'q': search, 'page': page,
         'total': total, 'page_size': page_size,
         'first_decision_enabled': os.getenv('FIRST_DECISION_ENABLED', '').lower() == 'true' and bool(os.getenv('OPENAI_API_KEY')) and bool(os.getenv('OPENAI_MODEL')),
     })
@@ -183,6 +203,53 @@ def run_first_decision(claim_id: int):
     except Exception:
         logger.exception('First-decision processing failed for claim %s', claim_id)
         raise HTTPException(status_code=503, detail='First-decision processing failed. No assessment was saved; try again or review manually.') from None
+
+
+class FinalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    decision: Literal['cover', 'do_not_cover']
+    assessment_id: int = Field(gt=0)
+    expected_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
+    acknowledged: Literal[True]
+    note: str = Field(default='', max_length=2000)
+
+
+@app.post('/claims/{claim_id}/final-decision')
+def submit_final_decision(request: Request, claim_id: int, payload: FinalDecisionRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may record a final coverage decision.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            claim = conn.execute('SELECT id FROM claims.claim WHERE id=%s FOR UPDATE', (claim_id,)).fetchone()
+            if claim is None:
+                raise HTTPException(status_code=404, detail='Claim not found.')
+            assessment = conn.execute('''SELECT id, information_considered FROM claims.claim_assessment WHERE claim_id=%s
+                ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
+            if not assessment or assessment['id'] != payload.assessment_id:
+                raise HTTPException(status_code=409, detail='The first-decision assessment changed or is missing. Reload and review the latest assessment.')
+            if (assessment['information_considered'] or {}).get('assessment_version') != 'extractive-v2':
+                raise HTTPException(status_code=409, detail='This earlier assessment may contain unreliable coverage wording. Run a current first-decision assessment before recording a final decision.')
+            conn.execute("SELECT id FROM claims.claim_evidence WHERE claim_id=%s AND regexp_replace(lower(trim(evidence_type)), '[ -]+', '_', 'g')='police_report' ORDER BY id FOR SHARE", (claim_id,)).fetchall()
+            reports = claim_police_status(conn, claim_id)
+            fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id))
+            if not hmac.compare_digest(fingerprint, payload.expected_fingerprint):
+                raise HTTPException(status_code=409, detail='The claim, assessment, or evidence changed. Reload and review the latest information.')
+            if any(report['status'] != 'approved' for report in reports):
+                raise HTTPException(status_code=409, detail='Every police report on this claim must have a current reviewer approval first.')
+            latest = conn.execute('''SELECT decision, review_fingerprint FROM claims.claim_final_decision
+                WHERE claim_id=%s ORDER BY id DESC LIMIT 1''', (claim_id,)).fetchone()
+            if latest and latest['decision'] == payload.decision and latest['review_fingerprint'] == fingerprint:
+                raise HTTPException(status_code=409, detail='This coverage decision has already been recorded for the current review.')
+            actor = request.session['user']
+            result = conn.execute('''INSERT INTO claims.claim_final_decision
+                (claim_id, assessment_id, decision, reviewer_sub, reviewer_email, note, police_review_snapshot, review_fingerprint)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id,decided_at''',
+                (claim_id,assessment['id'],payload.decision,actor['sub'],actor.get('email'),payload.note.strip(),Jsonb(reports),fingerprint)).fetchone()
+            conn.commit()
+            return {'decision': payload.decision, 'decision_id': result['id'], 'decided_at': result['decided_at']}
+    except psycopg.Error:
+        logger.exception('Unable to record final coverage decision for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='The decision could not be saved. Please try again.') from None
 
 
 @app.get('/claims/{claim_id}/latest-assessment')
@@ -206,6 +273,7 @@ def latest_assessment(claim_id: int):
     item['rule_reason'] = info.get('rule_reason', '')
     item['evidence_references'] = info.get('evidence_references', [])
     item['evidence_excerpts'] = info.get('evidence_excerpts', [])
+    item['police_review_status'] = info.get('police_review_status', [])
     item['assessment_version'] = info.get('assessment_version', 'legacy')
     item['policy_link_verified'] = info.get('policy_link_verified', False)
     return item
@@ -223,15 +291,69 @@ def evidence_detail(request: Request, claim_id: int, evidence_id: int):
             if evidence is None:
                 raise HTTPException(status_code=404, detail='Evidence not found for this claim.')
             documents = conn.execute(
-                'SELECT id, document_type, file_name FROM claims.claim_document WHERE claim_id = %s AND evidence_id = %s ORDER BY id',
+                'SELECT * FROM claims.claim_document WHERE claim_id = %s AND evidence_id = %s ORDER BY id',
                 (claim_id, evidence_id),
             ).fetchall()
+            review = None
+            if is_police_report(evidence):
+                fingerprint = report_fingerprint(evidence, documents)
+                history = conn.execute('''SELECT action, reviewer_sub, reviewer_email, note, reviewed_at, evidence_fingerprint
+                    FROM claims.police_investigation_review WHERE claim_id=%s AND evidence_id=%s
+                    ORDER BY id DESC LIMIT 20''', (claim_id, evidence_id)).fetchall()
+                review = {'status': review_status(history[0] if history else None, fingerprint),
+                          'fingerprint': fingerprint, 'history': history, 'can_review': can_review(request.session),
+                          'has_content': bool((evidence.get('evidence_description') or '').strip()) or bool(documents)}
     except psycopg.Error:
         logger.exception('Unable to load evidence for claim %s', claim_id)
         raise HTTPException(status_code=503, detail='Evidence temporarily unavailable.') from None
     return templates.TemplateResponse(request=request, name='evidence.html', context={
-        'claim_id': claim_id, 'evidence': evidence, 'documents': documents,
+        'claim_id': claim_id, 'evidence': evidence, 'documents': documents, 'review': review,
     })
+
+
+class PoliceReviewRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['approve', 'withdraw']
+    expected_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
+    note: str = Field(default='', max_length=2000)
+
+
+@app.post('/claims/{claim_id}/evidence/{evidence_id}/police-review')
+def submit_police_review(request: Request, claim_id: int, evidence_id: int, payload: PoliceReviewRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated police investigation reviewers may record a review.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id=%s AND id=%s FOR UPDATE',
+                                    (claim_id, evidence_id)).fetchone()
+            if evidence is None or not is_police_report(evidence):
+                raise HTTPException(status_code=404, detail='Police report not found for this claim.')
+            documents = conn.execute('SELECT * FROM claims.claim_document WHERE claim_id=%s AND evidence_id=%s ORDER BY id FOR SHARE',
+                                     (claim_id, evidence_id)).fetchall()
+            fingerprint = report_fingerprint(evidence, documents)
+            if not hmac.compare_digest(fingerprint, payload.expected_fingerprint):
+                raise HTTPException(status_code=409, detail='The report or its documents changed. Reload and review the current version.')
+            if not (evidence.get('evidence_description') or '').strip() and not documents:
+                raise HTTPException(status_code=409, detail='There is no report content to review.')
+            latest = conn.execute('''SELECT action, evidence_fingerprint FROM claims.police_investigation_review
+                                     WHERE claim_id=%s AND evidence_id=%s ORDER BY id DESC LIMIT 1''',
+                                  (claim_id, evidence_id)).fetchone()
+            status = review_status(latest, fingerprint)
+            if payload.action == 'approve' and status == 'approved':
+                raise HTTPException(status_code=409, detail='This version is already approved.')
+            if payload.action == 'withdraw' and status != 'approved':
+                raise HTTPException(status_code=409, detail='There is no current approval to withdraw.')
+            actor = request.session['user']
+            action = 'approved' if payload.action == 'approve' else 'withdrawn'
+            result = conn.execute('''INSERT INTO claims.police_investigation_review
+                (claim_id,evidence_id,action,reviewer_sub,reviewer_email,note,evidence_fingerprint)
+                VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id,reviewed_at''',
+                (claim_id,evidence_id,action,actor['sub'],actor.get('email'),payload.note.strip(),fingerprint)).fetchone()
+            conn.commit()
+            return {'status': action, 'review_id': result['id'], 'reviewed_at': result['reviewed_at']}
+    except psycopg.Error:
+        logger.exception('Unable to record police investigation review for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Review could not be saved. Please try again.') from None
 
 
 @app.get('/claims/{claim_id}/documents/{document_id}')
