@@ -6,12 +6,13 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, Response
 from fastapi import HTTPException, Query, Request
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Literal
 
-from police_review import (can_review, is_police_report, report_fingerprint, review_status,
+from police_review import (can_review, can_evaluate, is_police_report, report_fingerprint, review_status,
                            claim_police_status, claim_review_fingerprint, claim_source_fingerprint)
 from psycopg.types.json import Jsonb
+from review_insights import summarize_decisions
 
 import psycopg
 from psycopg.rows import dict_row
@@ -184,7 +185,43 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
         'claims': rows, 'selected': selected, 'matches': matches, 'policies': policies,
         'damage': damage, 'evidence': evidence, 'documents': documents, 'final_review': final_review, 'q': search, 'page': page,
         'total': total, 'page_size': page_size,
+        'is_evaluator': can_evaluate(request.session),
         'first_decision_enabled': os.getenv('FIRST_DECISION_ENABLED', '').lower() == 'true' and bool(os.getenv('OPENAI_API_KEY')) and bool(os.getenv('OPENAI_MODEL')),
+    })
+
+
+@app.get('/review-insights', response_class=HTMLResponse)
+def review_insights_page(request: Request, population: Literal['non_golden', 'golden'] = 'non_golden'):
+    if not can_evaluate(request.session):
+        raise HTTPException(status_code=403, detail='Only designated evaluators may view evaluation insights.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row,
+                             options='-c default_transaction_read_only=on') as conn:
+            has_registry = bool(conn.execute("SELECT to_regclass('test_fixtures.golden_claims') AS registry").fetchone()['registry'])
+            rows = []
+            if has_registry or population == 'non_golden':
+                join = 'LEFT JOIN test_fixtures.golden_claims f ON f.claim_id=d.claim_id' if has_registry else ''
+                where = ("WHERE f.claim_id IS NOT NULL" if population == 'golden' else "WHERE f.claim_id IS NULL") if has_registry else ''
+                rows = conn.execute('''WITH latest AS (
+                    SELECT DISTINCT ON (claim_id) * FROM claims.claim_final_decision ORDER BY claim_id,id DESC
+                ) SELECT d.id,d.claim_id,d.assessment_id,d.decision,d.note,d.review_fingerprint,d.decided_at,
+                    a.recommendation,a.certainty_score,a.model_version,a.policy_version,
+                    a.information_considered->>'rule_reason' AS rule_reason,
+                    (SELECT id FROM claims.claim_assessment x WHERE x.claim_id=d.claim_id ORDER BY assessed_at DESC,id DESC LIMIT 1) AS latest_assessment_id
+                    FROM latest d JOIN claims.claim_assessment a ON a.id=d.assessment_id AND a.claim_id=d.claim_id
+                ''' + join + ' ' + where + ' ORDER BY d.id DESC LIMIT 201').fetchall()
+            truncated = len(rows) > 200
+            rows = rows[:200]
+            for item in rows:
+                reports = claim_police_status(conn, item['claim_id'])
+                fingerprint = claim_review_fingerprint(item['assessment_id'], reports, claim_source_fingerprint(conn, item['claim_id']))
+                item['current'] = item['assessment_id'] == item['latest_assessment_id'] and hmac.compare_digest(item['review_fingerprint'], fingerprint)
+            summary = summarize_decisions(rows)
+    except psycopg.Error:
+        logger.exception('Unable to load review insights')
+        raise HTTPException(status_code=503, detail='Evaluation insights temporarily unavailable.') from None
+    return templates.TemplateResponse(request=request, name='review_insights.html', context={
+        'population': population, 'has_registry': has_registry, 'truncated': truncated, 'summary': summary,
     })
 
 
@@ -211,7 +248,15 @@ class FinalDecisionRequest(BaseModel):
     assessment_id: int = Field(gt=0)
     expected_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
     acknowledged: Literal[True]
-    note: str = Field(default='', max_length=2000)
+    note: str = Field(min_length=1, max_length=2000)
+
+    @field_validator('note')
+    @classmethod
+    def require_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError('A reason is required for every final decision.')
+        return value
 
 
 @app.post('/claims/{claim_id}/final-decision')

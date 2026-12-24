@@ -18,6 +18,20 @@ def can_review(session):
     return bool(reviewer_group()) and isinstance(groups, list) and reviewer_group() in groups
 
 
+def evaluator_group():
+    return os.getenv('EVALUATOR_GROUP', 'claim-evaluators').strip()
+
+
+def can_evaluate(session):
+    user = session.get('user')
+    if not isinstance(user, dict) or not user.get('sub'):
+        return False
+    groups = user.get('groups')
+    group = evaluator_group()
+    # A configuration mistake must not collapse the evaluator and reviewer roles.
+    return bool(group) and group != reviewer_group() and isinstance(groups, list) and group in groups
+
+
 def is_police_report(evidence):
     return (evidence.get('evidence_type') or '').strip().lower().replace(' ', '_').replace('-', '_') == 'police_report'
 

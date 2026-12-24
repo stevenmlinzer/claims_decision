@@ -259,6 +259,7 @@
       </div>
       <a class="nav active" href="/claims">Claims backlog</a>
       <a class="nav" href="/members">Members &amp; policies</a>
+      {% if is_evaluator %}<a class="nav" href="/review-insights">Evaluation insights</a>{% endif %}
       <a class="nav" href="/">Home</a>
       <form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>
     </aside>
@@ -499,8 +500,8 @@
                   {% elif not final_review.assessment_current %}<p>Run a current first-decision assessment to continue.</p>
                   {% elif not final_review.reports_approved %}<div class="notice">Every police report on this claim must have a current reviewer approval before a final coverage decision can be recorded.</div>
                   {% else %}
-                    <label for="final-note">Decision note (optional, up to 2,000 characters)</label><br />
-                    <textarea id="final-note" maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
+                    <label for="final-note">Reason for your final decision (required, up to 2,000 characters)</label><br />
+                    <textarea id="final-note" required maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
                     <p><label><input type="checkbox" id="final-ack" /> I have reviewed the assessment, evidence, applicable policy, and police approvals, and I am recording a final coverage decision.</label></p>
                     <p><button type="button" class="final-coverage-action" data-decision="cover">Record final decision: Cover</button> <button type="button" class="final-coverage-action" data-decision="do_not_cover">Record final decision: Do not cover</button></p>
                     <p id="final-message" role="alert"></p>
@@ -523,6 +524,7 @@
       document.querySelectorAll('.final-coverage-action').forEach((button) => button.addEventListener('click', async () => {
         const message = document.getElementById('final-message');
         const buttons = document.querySelectorAll('.final-coverage-action');
+        if (!document.getElementById('final-note').value.trim()) { message.textContent = 'Please provide a reason for your final decision.'; document.getElementById('final-note').focus(); return; }
         if (!document.getElementById('final-ack').checked) { message.textContent = 'Please confirm that you reviewed the claim before recording a final decision.'; return; }
         message.textContent = '';
         buttons.forEach(item => item.disabled = true);
@@ -562,7 +564,7 @@
         const warning = isLegacy ? 'Earlier assessment: its generated narrative may incorrectly claim that coverage was confirmed. No claim-to-policy link was verified. Treat it as unverified and rerun or review manually.\n\n' : '';
         const excerpts = (data.evidence_excerpts || []).map(item => `${item.source_id}: “${item.quote}”`).join('\n');
         const legacyDetails = isLegacy ? `\nEarlier supporting evidence: ${(data.supporting_evidence || []).join('; ') || 'None identified'}\nEarlier conflicting evidence: ${(data.conflicting_evidence || []).join('; ') || 'None identified'}\n` : '';
-        const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}\n\nSource excerpts (not independently verified):\n${excerpts || 'No verified excerpts available'}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nSources: ${(data.evidence_references || []).join(', ') || 'None'}\nConfidence: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
+        const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}\n\nSource excerpts (not independently verified):\n${excerpts || 'No verified excerpts available'}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nSources: ${(data.evidence_references || []).join(', ') || 'None'}\nConfidence in preliminary recommendation: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
         showReferenceText(element, text, data.claim_id);
       }
       document.querySelectorAll('.run-decision').forEach((button) => {

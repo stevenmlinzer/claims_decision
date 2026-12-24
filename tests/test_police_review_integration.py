@@ -88,6 +88,7 @@ class FakeResponses:
 fake=SimpleNamespace(responses=FakeResponses())
 result=first_decision.assess_claim(claim, client=fake)
 assert result['recommendation'] == 'refer_for_human_review'
+assert result['certainty_score'] == 50
 assert {'evidence_id':report,'status':'withdrawn'} in result['police_review_status']
 assert any('review and approve' in x for x in result['missing_information'])
 assert fake.responses.input['police_review_status'] == result['police_review_status']
@@ -114,6 +115,8 @@ assert r.status_code == 200 and 'Every police report on this claim' in r.text
 assert client.post(final_url, headers={'Origin':origin}, json=final_payload(claim,assessment_id)).status_code == 409
 assert post('approve',fingerprint(),'Investigation reviewed').status_code == 200
 payload=final_payload(claim,assessment_id)
+for missing in ({key:value for key,value in payload.items() if key != 'note'}, {**payload,'note':''}, {**payload,'note':'  \n\t '}):
+    assert client.post(final_url, headers={'Origin':origin}, json=missing).status_code == 422
 assert client.post(final_url, headers={'Origin':'http://evil.example'}, json=payload).status_code == 403
 assert client.post(final_url, headers={'Origin':origin}, json={**payload,'acknowledged':False}).status_code == 422
 assert client.post(final_url, headers={'Origin':origin}, json={**payload,'expected_fingerprint':'0'*64}).status_code == 409

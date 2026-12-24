@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evaluation insights · Claimdesk</title>
+  <style>
+    body{margin:0;background:#f3f6f7;color:#23343d;font:16px system-ui,sans-serif}main{max-width:1000px;margin:32px auto;padding:0 20px}a{color:#246f58}.card{background:#fff;border:1px solid #dce7e4;border-radius:12px;padding:20px;margin:16px 0}h1{font-size:28px}h2{font-size:20px;margin-top:0}p,li{line-height:1.5}.muted{color:#52666d}.nav a{margin-right:16px}.selected{font-weight:700}.stats{display:flex;gap:16px;flex-wrap:wrap}.stats div{min-width:150px;padding:12px;background:#eef6f2;border-radius:8px}.stats strong{display:block;font-size:24px}table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid #dce7e4;text-align:left;padding:8px;vertical-align:top}.scroll{overflow:auto}.note{white-space:pre-wrap;overflow-wrap:anywhere}.notice{background:#fff7dd;padding:12px;border-radius:8px}
+  </style>
+</head>
+<body><main>
+  <p><a href="/claims">← Back to claims</a></p>
+  <h1>Evaluation insights</h1>
+  <p>Compare first-decision recommendations with recorded human decisions. Suggestions are for human review and do not change the application’s rules or prompts.</p>
+  <nav class="nav" aria-label="Claim population"><a href="/review-insights?population=non_golden" {% if population == 'non_golden' %}class="selected" aria-current="page"{% endif %}>Non-golden claims</a><a href="/review-insights?population=golden" {% if population == 'golden' %}class="selected" aria-current="page"{% endif %}>Golden test cases</a></nav>
+  {% if population == 'golden' and not has_registry %}<p class="notice">The golden-case registry is not available in this database.</p>{% endif %}
+  <section class="card"><h2>Decisions reviewed</h2>
+    <p class="muted">{{ 'Golden test cases' if population == 'golden' else 'Non-golden claims' }} · Latest human decision per claim{% if truncated %} · Most recent 200 claims{% endif %}. This is a selected sample of reviewed claims, not proof of accuracy for all claims.</p>
+    <div class="stats"><div><strong>{{ summary.all_count }}</strong>Claims with decisions</div><div><strong>{{ summary.current_count }}</strong>Current records analyzed</div><div><strong>{{ summary.stale_count }}</strong>Changed since decision</div><div><strong>{{ summary.missing_reason }}</strong>Earlier decisions with no reason</div></div>
+    <p class="muted">Changed claims are excluded from the comparisons below. Earlier decisions without a reason remain in the counts, but have no explanation to analyze.</p>
+  </section>
+  <section class="card"><h2>First decision and human outcome</h2>
+    <p>Comparable cover or do-not-cover recommendations: <strong>{{ summary.comparable_count }}</strong> · Agreements: <strong>{{ summary.agreement_count }}</strong> · Disagreements: <strong>{{ summary.disagreement_count }}</strong>.</p>
+    <p>Referred for human review: <strong>{{ summary.referral_count }}</strong> · Human outcomes: {{ summary.referral_outcomes.get('cover', 0) }} cover, {{ summary.referral_outcomes.get('do_not_cover', 0) }} do not cover. Referrals are shown separately because they are not cover-or-deny predictions.</p>
+    <div class="scroll"><table><caption>Confidence bands for comparable cover or do-not-cover recommendations</caption><thead><tr><th>Reported confidence</th><th>Claims</th><th>Agreements with human decision</th></tr></thead><tbody>{% for band in summary.bands %}<tr><td>{{ band.label }}</td><td>{{ band.count }}</td><td>{{ band.agreements }}</td></tr>{% endfor %}</tbody></table></div>
+    <p class="muted">The score is a subjective, uncalibrated estimate of confidence in the preliminary recommendation. These counts are agreement with human decisions, not independently verified accuracy or proof of calibration.</p>
+  </section>
+  <section class="card"><h2>Patterns over time</h2>
+    {% if summary.months %}<div class="scroll"><table><caption>Latest decisions per claim, grouped by decision month (UTC)</caption><thead><tr><th>Month</th><th>Decisions</th><th>Referrals</th><th>Comparable</th><th>Disagreements</th></tr></thead><tbody>{% for month in summary.months %}<tr><td>{{ month.month }}</td><td>{{ month.count }}</td><td>{{ month.referrals }}</td><td>{{ month.comparable }}</td><td>{{ month.disagreements }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>No current decisions have been recorded in this population.</p>{% endif %}
+    {% if summary.versions %}<p class="muted">Assessment versions represented:</p><ul>{% for version in summary.versions %}<li>{{ version.model }} / {{ version.policy }}: {{ version.count }} claim(s)</li>{% endfor %}</ul>{% endif %}
+  </section>
+  <section class="card"><h2>Suggested follow-up for human review</h2><ul>{% for proposal in summary.proposals %}<li>{{ proposal }}</li>{% endfor %}</ul><p class="muted">A person must investigate these suggestions and explicitly approve any proposed rule or prompt change. No changes are applied automatically.</p></section>
+  <section class="card"><h2>Cases to examine</h2>
+    {% if summary.attention %}<div class="scroll"><table><caption>Up to 25 recent referrals and disagreements</caption><thead><tr><th>Claim</th><th>First decision</th><th>Human decision</th><th>Human reason</th></tr></thead><tbody>{% for item in summary.attention %}<tr><td><a href="/claims?claim_id={{ item.claim_id }}">#{{ item.claim_id }}</a></td><td>{{ item.recommendation|replace('_', ' ') }}<br /><span class="muted">Confidence {{ item.certainty_score }}/100</span></td><td>{{ item.decision|replace('_', ' ') }}</td><td class="note">{{ item.note or 'Not recorded in this earlier decision.' }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>There are no current referrals or disagreements to show.</p>{% endif %}
+  </section>
+</main></body></html>

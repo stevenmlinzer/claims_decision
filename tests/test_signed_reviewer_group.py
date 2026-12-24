@@ -31,8 +31,17 @@ def submit():
         json={'action':'approve','expected_fingerprint':'0'*64})
 login([])
 assert submit().status_code==403
+assert client.get('/review-insights').status_code==403
 login(['police-investigation-reviewers'])
 assert submit().status_code==404
-login('police-investigation-reviewers')
+assert client.get('/review-insights').status_code==403
+login(['claim-evaluators'])
 assert submit().status_code==403
-print('Passed: designated group is accepted only from a valid signed ID-token group list.')
+assert client.get('/review-insights').status_code==200
+login(['claim-evaluators','police-investigation-reviewers'])
+assert submit().status_code==404
+assert client.get('/review-insights').status_code==200
+login('claim-evaluators')
+assert submit().status_code==403
+assert client.get('/review-insights').status_code==403
+print('Passed: evaluator and reviewer access require valid signed ID-token group lists.')
