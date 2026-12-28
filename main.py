@@ -1,6 +1,7 @@
 import logging
 import os
 import hmac
+from datetime import date
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, Response
@@ -10,9 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Literal
 
 from police_review import (can_review, can_evaluate, is_police_report, report_fingerprint, review_status,
-                           claim_police_status, claim_review_fingerprint, claim_source_fingerprint)
+                           claim_police_status, claim_review_fingerprint, claim_source_fingerprint,
+                           lock_claim_sources, save_review_sources)
 from psycopg.types.json import Jsonb
 from review_insights import summarize_decisions
+from first_decision import check_saved_findings
+from policy_link import current_confirmation, is_golden_claim, confirm_policy, PolicyLinkError
+from phrase_analysis import analyze_phrase, claim_source_text
+from first_decision import AssessmentError
 
 import psycopg
 from psycopg.rows import dict_row
@@ -129,7 +135,8 @@ def members_page(
 @app.get('/claims', response_class=HTMLResponse)
 def claims_page(request: Request, q: str = Query(default='', max_length=100),
                 claim_id: int | None = Query(default=None, ge=1),
-                page: int = Query(default=1, ge=1)):
+                page: int = Query(default=1, ge=1),
+                status: Literal['all', 'information_needed', 'ready_for_review', 'decided'] = 'all'):
     """Read-only claims worklist. No coverage decision is made here."""
     page_size = 25
     search = q.strip()
@@ -141,15 +148,36 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
             where = """WHERE (%s = '' OR CAST(c.id AS text) ILIKE %s
                        OR c.claimant_first_name ILIKE %s OR c.claimant_last_name ILIKE %s
                        OR (c.claimant_first_name || ' ' || c.claimant_last_name) ILIKE %s)"""
-            params = (search, pattern, pattern, pattern, pattern)
-            total = conn.execute('SELECT count(*) AS n FROM claims.claim c ' + where, params).fetchone()['n']
+            queue_join = ''' LEFT JOIN LATERAL (SELECT event_type FROM claims.claim_review_queue_event e
+                WHERE e.claim_id=c.id ORDER BY e.id DESC LIMIT 1) qevent ON true
+                LEFT JOIN LATERAL (SELECT id FROM claims.claim_final_decision d
+                WHERE d.claim_id=c.id ORDER BY d.id DESC LIMIT 1) final ON true '''
+            state_expr = """CASE WHEN qevent.event_type='information_needed' THEN 'information_needed'
+                WHEN qevent.event_type='ready_for_review' THEN 'ready_for_review'
+                WHEN qevent.event_type='decision_recorded' OR final.id IS NOT NULL THEN 'decided'
+                ELSE 'ready_for_review' END"""
+            where += ' AND (%s = \'all\' OR (' + state_expr + ') = %s)'
+            params = (search, pattern, pattern, pattern, pattern, status, status)
+            total = conn.execute('SELECT count(*) AS n FROM claims.claim c ' + queue_join + where, params).fetchone()['n']
+            assessment_join = ''' LEFT JOIN LATERAL (SELECT certainty_score,
+                information_considered->>'assessment_version' AS assessment_version
+                FROM claims.claim_assessment a WHERE a.claim_id=c.id
+                ORDER BY a.assessed_at DESC, a.id DESC LIMIT 1) latest_assessment ON true '''
             rows = conn.execute('''SELECT c.id, c.claimant_first_name, c.claimant_last_name,
-                c.incident_datetime, c.incident_city, c.incident_state, c.total_claim_amt
-                FROM claims.claim c ''' + where + ''' ORDER BY c.incident_datetime DESC NULLS LAST, c.id DESC
+                c.incident_datetime, c.incident_city, c.incident_state, c.total_claim_amt,
+                latest_assessment.certainty_score AS latest_confidence,
+                latest_assessment.assessment_version AS latest_assessment_version, ''' + state_expr + ''' AS queue_status
+                FROM claims.claim c ''' + queue_join + assessment_join + where + ''' ORDER BY c.incident_datetime DESC NULLS LAST, c.id DESC
                 LIMIT %s OFFSET %s''', (*params, page_size, (page - 1) * page_size)).fetchall()
             selected = None
             matches, policies, damage, evidence, documents = [], [], [], [], []
             final_review = None
+            queue = None
+            policy_confirmation = None
+            policy_wording_versions = []
+            policy_confirmation_history = []
+            corporate_versions = []
+            selected_is_golden = False
             if claim_id is None and rows:
                 claim_id = rows[0]['id']
             if claim_id is not None:
@@ -163,6 +191,22 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                         policies = conn.execute('''SELECT id, start_date, end_date, car_year, car_make, car_model,
                             collision_deductable_amt, comprehensive_deductable_amt, liab_body_amt, liab_prop_amt
                             FROM claims.mem_policy WHERE mem_id = %s ORDER BY id''', (matches[0]['id'],)).fetchall()
+                    selected_is_golden = is_golden_claim(conn,selected['id'])
+                    policy_confirmation = current_confirmation(conn, selected)
+                    policy_confirmation_history = conn.execute('''SELECT c.id,c.policy_id,c.wording_version_id,c.reason,c.reviewer_sub,c.reviewer_email,c.confirmed_at,
+                        r.reason AS withdrawn_reason,r.reviewer_email AS withdrawn_by,r.revoked_at
+                        FROM claims.claim_policy_confirmation c LEFT JOIN claims.claim_policy_revocation r ON r.confirmation_id=c.id
+                        WHERE c.claim_id=%s ORDER BY c.id DESC LIMIT 20''',(claim_id,)).fetchall()
+                    if selected.get('incident_datetime'):
+                        policy_wording_versions = conn.execute('''SELECT id, version_label, title, effective_from, effective_to, is_test
+                            FROM claims.policy_wording_version WHERE effective_from<=%s AND effective_to>=%s
+                            AND (NOT is_test OR %s) ORDER BY id''',
+                            (selected['incident_datetime'].date(),selected['incident_datetime'].date(),selected_is_golden)).fetchall()
+                    incident_day = selected['incident_datetime'].date() if selected.get('incident_datetime') else None
+                    corporate_versions = conn.execute('''SELECT id,document_name,version_label,is_test FROM claims.corporate_document_version
+                        WHERE (NOT is_test OR %s) AND ((effective_from IS NULL AND effective_to IS NULL) OR
+                        (%s::date IS NOT NULL AND (effective_from IS NULL OR effective_from<=%s) AND (effective_to IS NULL OR effective_to>=%s))) ORDER BY document_name,version_label''',
+                        (selected_is_golden,incident_day,incident_day,incident_day)).fetchall()
                     damage = conn.execute('SELECT * FROM claims.claim_damage WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     documents = conn.execute('SELECT id, document_type, file_name, content_type, evidence_id, damage_id FROM claims.claim_document WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
@@ -170,24 +214,272 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                         FROM claims.claim_assessment WHERE claim_id=%s ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
                     reports = claim_police_status(conn, claim_id)
                     final_history = conn.execute('''SELECT id, assessment_id, decision, reviewer_sub, reviewer_email,
-                        note, review_fingerprint, decided_at FROM claims.claim_final_decision
+                        note, review_fingerprint, source_snapshot_id, decided_at FROM claims.claim_final_decision
                         WHERE claim_id=%s ORDER BY id DESC LIMIT 20''', (claim_id,)).fetchall()
+                    queue_history = conn.execute('''SELECT id,event_type,reason,reviewer_sub,reviewer_email,source_snapshot_id,recorded_at
+                        FROM claims.claim_review_queue_event WHERE claim_id=%s ORDER BY id DESC LIMIT 20''', (claim_id,)).fetchall()
+                    latest_queue_event = queue_history[0] if queue_history else None
+                    queue_status = latest_queue_event['event_type'] if latest_queue_event else ('decision_recorded' if final_history else 'ready_for_review')
+                    queue = {'status': queue_status, 'history': queue_history,
+                             'latest_event_id': latest_queue_event['id'] if latest_queue_event else None,
+                             'can_review': can_review(request.session)}
                     fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id)) if assessment else None
                     final_review = {'assessment': assessment, 'reports': reports, 'history': final_history,
                                     'assessment_current': bool(assessment and (assessment['information_considered'] or {}).get('assessment_version') == 'extractive-v2'),
                                     'fingerprint': fingerprint, 'can_review': can_review(request.session),
                                     'reports_approved': all(item['status'] == 'approved' for item in reports),
                                     'has_changed': bool(final_history and final_history[0]['review_fingerprint'] != fingerprint)}
+                    expected_policy_id = policy_confirmation['link']['id'] if policy_confirmation and policy_confirmation['status']=='confirmed' else None
+                    final_review['policy_review_needed'] = bool((policy_confirmation and policy_confirmation['status']=='stale') or (assessment and (assessment['information_considered'] or {}).get('policy_confirmation_id') != expected_policy_id))
+                    saved_findings = (assessment['information_considered'] or {}).get('findings', []) if assessment else []
+                    source_docs = conn.execute('SELECT id, content_type, file_content FROM claims.claim_document WHERE claim_id=%s ORDER BY id', (claim_id,)).fetchall() if saved_findings else []
+                    policy_sources = {}
+                    if assessment and policy_confirmation and policy_confirmation['status']=='confirmed' and (assessment['information_considered'] or {}).get('policy_confirmation_id') == policy_confirmation['link']['id']:
+                        policy_sources[f"policy:{policy_confirmation['wording']['id']}"] = policy_confirmation['wording']['content']
+                    final_review['findings'] = check_saved_findings(saved_findings, evidence, source_docs, policy_sources)
     except psycopg.Error:
         logger.exception('Unable to load claims backlog')
         raise HTTPException(status_code=503, detail='Database temporarily unavailable') from None
     return templates.TemplateResponse(request=request, name='claims.html', context={
         'claims': rows, 'selected': selected, 'matches': matches, 'policies': policies,
-        'damage': damage, 'evidence': evidence, 'documents': documents, 'final_review': final_review, 'q': search, 'page': page,
+        'damage': damage, 'evidence': evidence, 'documents': documents, 'final_review': final_review, 'queue': queue, 'q': search, 'page': page, 'status': status,
+        'policy_confirmation': policy_confirmation, 'policy_confirmation_history':policy_confirmation_history, 'policy_wording_versions': policy_wording_versions, 'corporate_versions':corporate_versions, 'selected_is_golden':selected_is_golden,
         'total': total, 'page_size': page_size,
         'is_evaluator': can_evaluate(request.session),
         'first_decision_enabled': os.getenv('FIRST_DECISION_ENABLED', '').lower() == 'true' and bool(os.getenv('OPENAI_API_KEY')) and bool(os.getenv('OPENAI_MODEL')),
     })
+
+
+class CorporateVersionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    document_name: str = Field(min_length=1,max_length=200)
+    version_label: str = Field(min_length=1,max_length=100)
+    source_description: str = Field(min_length=1,max_length=1000)
+    content: str = Field(min_length=1,max_length=100000)
+    effective_from: date | None = None
+    effective_to: date | None = None
+
+
+@app.post('/corporate-documents/test-version')
+def add_test_corporate_version(request: Request, payload: CorporateVersionRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may add test documents.')
+    if not all(x.strip() for x in (payload.document_name,payload.version_label,payload.source_description,payload.content)):
+        raise HTTPException(status_code=422, detail='Name, version, source and text are required.')
+    if payload.effective_from and payload.effective_to and payload.effective_from > payload.effective_to:
+        raise HTTPException(status_code=422, detail='The document start date must not follow its end date.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            row = conn.execute('''INSERT INTO claims.corporate_document_version
+                (document_name,version_label,source_description,content,effective_from,effective_to,is_test,created_by)
+                VALUES (%s,%s,%s,%s,%s,%s,TRUE,%s) RETURNING id''',
+                (payload.document_name.strip(),payload.version_label.strip(),payload.source_description.strip(),payload.content,
+                 payload.effective_from,payload.effective_to,request.session['user']['sub'])).fetchone()
+            conn.commit()
+            return {'id':row['id']}
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail='This document name and version already exist.') from None
+    except psycopg.Error:
+        logger.exception('Unable to save test corporate document')
+        raise HTTPException(status_code=503, detail='Document could not be saved.') from None
+
+
+class PhraseAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    question: str = Field(min_length=1,max_length=2000)
+    corporate_ids: list[int] = Field(default_factory=list,max_length=20)
+
+
+@app.post('/claims/{claim_id}/phrase-analysis')
+def run_phrase_analysis(request: Request, claim_id: int, payload: PhraseAnalysisRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may analyze claim sources.')
+    if not payload.question.strip() or any(item <= 0 for item in payload.corporate_ids):
+        raise HTTPException(status_code=422, detail='Enter a question and valid document selections.')
+    try:
+        return analyze_phrase(claim_id,payload.question.strip(),payload.corporate_ids)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except AssessmentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception:
+        logger.exception('Question analysis failed for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Question analysis failed; please try again or review manually.') from None
+
+
+@app.get('/claims/{claim_id}/source', response_class=HTMLResponse)
+def claim_source(request: Request, claim_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Claim source unavailable.') from None
+    if not claim:
+        raise HTTPException(status_code=404, detail='Claim not found.')
+    return templates.TemplateResponse(request=request,name='source_text.html',context={'title':f'Claim #{claim_id}', 'source_text':claim_source_text(claim), 'notice':''})
+
+
+@app.get('/corporate-documents/{document_id}', response_class=HTMLResponse)
+def corporate_document(request: Request, document_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            doc = conn.execute('SELECT * FROM claims.corporate_document_version WHERE id=%s', (document_id,)).fetchone()
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Corporate document unavailable.') from None
+    if not doc:
+        raise HTTPException(status_code=404, detail='Corporate document not found.')
+    notice = f"{'Test document. ' if doc['is_test'] else ''}Version {doc['version_label']}. Source: {doc['source_description']}"
+    return templates.TemplateResponse(request=request,name='source_text.html',context={'title':doc['document_name'], 'source_text':doc['content'], 'notice':notice})
+
+
+def _claim_record_source(request: Request, claim_id: int, record_id: int, kind: str):
+    query = ('SELECT * FROM claims.claim_evidence WHERE claim_id=%s AND id=%s' if kind == 'evidence'
+             else 'SELECT * FROM claims.claim_damage WHERE claim_id=%s AND id=%s')
+    try:
+        with psycopg.connect(connect_timeout=5,row_factory=dict_row,options='-c default_transaction_read_only=on') as conn:
+            item = conn.execute(query,(claim_id,record_id)).fetchone()
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Source record unavailable.') from None
+    if not item:
+        raise HTTPException(status_code=404, detail='Source not found for this claim.')
+    return templates.TemplateResponse(request=request,name='source_text.html',context={'title':f'{kind.title()} #{record_id} · Claim #{claim_id}', 'source_text':claim_source_text(item), 'notice':''})
+
+
+@app.get('/claims/{claim_id}/evidence/{record_id}/source-record', response_class=HTMLResponse)
+def evidence_source_record(request: Request, claim_id: int, record_id: int):
+    return _claim_record_source(request,claim_id,record_id,'evidence')
+
+
+@app.get('/claims/{claim_id}/damage/{record_id}/source-record', response_class=HTMLResponse)
+def damage_source_record(request: Request, claim_id: int, record_id: int):
+    return _claim_record_source(request,claim_id,record_id,'damage')
+
+
+class PolicyConfirmationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    policy_id: int = Field(gt=0)
+    wording_version_id: int = Field(gt=0)
+    vehicle_make: str = Field(min_length=1, max_length=100)
+    vehicle_model: str = Field(min_length=1, max_length=100)
+    vehicle_year: int = Field(ge=1886, le=2100)
+    reason: str = Field(min_length=1, max_length=2000)
+    acknowledged: Literal[True]
+
+
+@app.post('/claims/{claim_id}/policy-confirmation')
+def record_policy_confirmation(request: Request, claim_id: int, payload: PolicyConfirmationRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may confirm a policy.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            result = confirm_policy(conn,claim_id,payload.policy_id,payload.wording_version_id,
+                payload.vehicle_make,payload.vehicle_model,payload.vehicle_year,payload.reason,request.session['user'])
+            conn.commit()
+            return {'id':result['id'],'confirmed_at':result['confirmed_at']}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except PolicyLinkError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except psycopg.Error:
+        logger.exception('Unable to confirm policy for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Policy confirmation could not be saved.') from None
+
+
+@app.get('/policy-wording/{wording_id}', response_class=HTMLResponse)
+def policy_wording(request: Request, wording_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            wording = conn.execute('SELECT * FROM claims.policy_wording_version WHERE id=%s', (wording_id,)).fetchone()
+    except psycopg.Error:
+        logger.exception('Unable to load policy wording')
+        raise HTTPException(status_code=503, detail='Policy wording temporarily unavailable.') from None
+    if not wording:
+        raise HTTPException(status_code=404, detail='Policy wording not found.')
+    return templates.TemplateResponse(request=request, name='policy_wording.html', context={'wording':wording})
+
+
+@app.get('/claims/{claim_id}/policy-confirmations/{confirmation_id}', response_class=HTMLResponse)
+def policy_confirmation_history_detail(request: Request, claim_id: int, confirmation_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5,row_factory=dict_row,options='-c default_transaction_read_only=on') as conn:
+            item = conn.execute('''SELECT c.*,r.reason AS withdrawn_reason,r.reviewer_sub AS withdrawn_sub,
+                r.reviewer_email AS withdrawn_by,r.revoked_at FROM claims.claim_policy_confirmation c
+                LEFT JOIN claims.claim_policy_revocation r ON r.confirmation_id=c.id WHERE c.id=%s AND c.claim_id=%s''', (confirmation_id,claim_id)).fetchone()
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Policy confirmation history unavailable.') from None
+    if not item:
+        raise HTTPException(status_code=404, detail='Policy confirmation not found for this claim.')
+    return templates.TemplateResponse(request=request,name='policy_confirmation_history.html',context={'item':item,'claim_id':claim_id})
+
+
+class PolicyRevocationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    confirmation_id: int = Field(gt=0)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+@app.post('/claims/{claim_id}/policy-revocation')
+def revoke_policy_confirmation(request: Request, claim_id: int, payload: PolicyRevocationRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may withdraw a policy confirmation.')
+    if not payload.reason.strip():
+        raise HTTPException(status_code=422, detail='A reason for withdrawing the confirmation is required.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s FOR UPDATE', (claim_id,)).fetchone()
+            if not claim:
+                raise HTTPException(status_code=404, detail='Claim not found.')
+            current = current_confirmation(conn,claim)
+            if not current or current['status']=='revoked' or current['link']['id'] != payload.confirmation_id:
+                raise HTTPException(status_code=409, detail='The policy confirmation changed. Reload the claim.')
+            actor = request.session['user']
+            result = conn.execute('''INSERT INTO claims.claim_policy_revocation (confirmation_id,reason,reviewer_sub,reviewer_email)
+                VALUES (%s,%s,%s,%s) RETURNING id''', (payload.confirmation_id,payload.reason.strip(),actor['sub'],actor.get('email'))).fetchone()
+            conn.commit()
+            return {'id':result['id']}
+    except psycopg.Error:
+        logger.exception('Unable to withdraw policy confirmation for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Policy confirmation could not be withdrawn.') from None
+
+
+class ReviewQueueRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['request_information', 'ready_for_review']
+    reason: str = Field(default='', max_length=2000)
+    expected_event_id: int | None = Field(ge=1)
+
+
+@app.post('/claims/{claim_id}/review-queue')
+def update_review_queue(request: Request, claim_id: int, payload: ReviewQueueRequest):
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may update the review queue.')
+    reason = payload.reason.strip()
+    if payload.action == 'request_information' and not reason:
+        raise HTTPException(status_code=422, detail='Describe the information needed before returning the claim to the queue.')
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
+            claim = conn.execute('SELECT id FROM claims.claim WHERE id=%s FOR UPDATE', (claim_id,)).fetchone()
+            if claim is None:
+                raise HTTPException(status_code=404, detail='Claim not found.')
+            latest = conn.execute('''SELECT id,event_type FROM claims.claim_review_queue_event
+                WHERE claim_id=%s ORDER BY id DESC LIMIT 1''', (claim_id,)).fetchone()
+            if (latest['id'] if latest else None) != payload.expected_event_id:
+                raise HTTPException(status_code=409, detail='The queue status changed. Reload the claim before continuing.')
+            if payload.action == 'ready_for_review' and (not latest or latest['event_type'] != 'information_needed'):
+                raise HTTPException(status_code=409, detail='This claim is not currently waiting for information.')
+            source_evidence, source_documents = lock_claim_sources(conn, claim_id)
+            snapshot_id = save_review_sources(conn, claim_id, 'claim', source_evidence, source_documents)
+            action = 'information_needed' if payload.action == 'request_information' else 'ready_for_review'
+            actor = request.session['user']
+            event = conn.execute('''INSERT INTO claims.claim_review_queue_event
+                (claim_id,event_type,reason,reviewer_sub,reviewer_email,source_snapshot_id)
+                VALUES (%s,%s,%s,%s,%s,%s) RETURNING id,recorded_at''',
+                (claim_id,action,reason,actor['sub'],actor.get('email'),snapshot_id)).fetchone()
+            conn.commit()
+            return {'status': action, 'event_id': event['id'], 'recorded_at': event['recorded_at']}
+    except psycopg.Error:
+        logger.exception('Unable to update the review queue for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Queue update could not be saved. Please try again.') from None
 
 
 @app.get('/review-insights', response_class=HTMLResponse)
@@ -215,7 +507,10 @@ def review_insights_page(request: Request, population: Literal['non_golden', 'go
             for item in rows:
                 reports = claim_police_status(conn, item['claim_id'])
                 fingerprint = claim_review_fingerprint(item['assessment_id'], reports, claim_source_fingerprint(conn, item['claim_id']))
-                item['current'] = item['assessment_id'] == item['latest_assessment_id'] and hmac.compare_digest(item['review_fingerprint'], fingerprint)
+                latest_queue = conn.execute('''SELECT event_type,final_decision_id FROM claims.claim_review_queue_event
+                    WHERE claim_id=%s ORDER BY id DESC LIMIT 1''', (item['claim_id'],)).fetchone()
+                queue_current = not latest_queue or (latest_queue['event_type'] == 'decision_recorded' and latest_queue['final_decision_id'] == item['id'])
+                item['current'] = queue_current and item['assessment_id'] == item['latest_assessment_id'] and hmac.compare_digest(item['review_fingerprint'], fingerprint)
             summary = summarize_decisions(rows)
     except psycopg.Error:
         logger.exception('Unable to load review insights')
@@ -248,6 +543,7 @@ class FinalDecisionRequest(BaseModel):
     assessment_id: int = Field(gt=0)
     expected_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
     acknowledged: Literal[True]
+    expected_queue_event_id: int | None = Field(ge=1)
     note: str = Field(min_length=1, max_length=2000)
 
     @field_validator('note')
@@ -268,13 +564,24 @@ def submit_final_decision(request: Request, claim_id: int, payload: FinalDecisio
             claim = conn.execute('SELECT id FROM claims.claim WHERE id=%s FOR UPDATE', (claim_id,)).fetchone()
             if claim is None:
                 raise HTTPException(status_code=404, detail='Claim not found.')
+            latest_queue = conn.execute('''SELECT id,event_type FROM claims.claim_review_queue_event
+                WHERE claim_id=%s ORDER BY id DESC LIMIT 1''', (claim_id,)).fetchone()
+            if (latest_queue['id'] if latest_queue else None) != payload.expected_queue_event_id:
+                raise HTTPException(status_code=409, detail='The queue status changed. Reload the claim before recording a final decision.')
+            if latest_queue and latest_queue['event_type'] == 'information_needed':
+                raise HTTPException(status_code=409, detail='The claim is waiting for information. Move it back to review before recording a final decision.')
             assessment = conn.execute('''SELECT id, information_considered FROM claims.claim_assessment WHERE claim_id=%s
                 ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
             if not assessment or assessment['id'] != payload.assessment_id:
                 raise HTTPException(status_code=409, detail='The first-decision assessment changed or is missing. Reload and review the latest assessment.')
             if (assessment['information_considered'] or {}).get('assessment_version') != 'extractive-v2':
                 raise HTTPException(status_code=409, detail='This earlier assessment may contain unreliable coverage wording. Run a current first-decision assessment before recording a final decision.')
-            conn.execute("SELECT id FROM claims.claim_evidence WHERE claim_id=%s AND regexp_replace(lower(trim(evidence_type)), '[ -]+', '_', 'g')='police_report' ORDER BY id FOR SHARE", (claim_id,)).fetchall()
+            full_claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+            confirmation = current_confirmation(conn,full_claim)
+            expected_policy_id = confirmation['link']['id'] if confirmation and confirmation['status']=='confirmed' else None
+            if (confirmation and confirmation['status']=='stale') or (assessment['information_considered'] or {}).get('policy_confirmation_id') != expected_policy_id:
+                raise HTTPException(status_code=409, detail='The policy confirmation is stale or not reflected in the assessment. Confirm it and run first decision again.')
+            source_evidence, source_documents = lock_claim_sources(conn, claim_id)
             reports = claim_police_status(conn, claim_id)
             fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id))
             if not hmac.compare_digest(fingerprint, payload.expected_fingerprint):
@@ -285,11 +592,16 @@ def submit_final_decision(request: Request, claim_id: int, payload: FinalDecisio
                 WHERE claim_id=%s ORDER BY id DESC LIMIT 1''', (claim_id,)).fetchone()
             if latest and latest['decision'] == payload.decision and latest['review_fingerprint'] == fingerprint:
                 raise HTTPException(status_code=409, detail='This coverage decision has already been recorded for the current review.')
+            snapshot_id = save_review_sources(conn, claim_id, 'claim', source_evidence, source_documents)
             actor = request.session['user']
             result = conn.execute('''INSERT INTO claims.claim_final_decision
-                (claim_id, assessment_id, decision, reviewer_sub, reviewer_email, note, police_review_snapshot, review_fingerprint)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id,decided_at''',
-                (claim_id,assessment['id'],payload.decision,actor['sub'],actor.get('email'),payload.note.strip(),Jsonb(reports),fingerprint)).fetchone()
+                (claim_id, assessment_id, decision, reviewer_sub, reviewer_email, note, police_review_snapshot, review_fingerprint, source_snapshot_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id,decided_at''',
+                (claim_id,assessment['id'],payload.decision,actor['sub'],actor.get('email'),payload.note.strip(),Jsonb(reports),fingerprint,snapshot_id)).fetchone()
+            conn.execute('''INSERT INTO claims.claim_review_queue_event
+                (claim_id,event_type,reason,reviewer_sub,reviewer_email,final_decision_id,source_snapshot_id)
+                VALUES (%s,'decision_recorded',%s,%s,%s,%s,%s)''',
+                (claim_id,payload.note,actor['sub'],actor.get('email'),result['id'],snapshot_id))
             conn.commit()
             return {'decision': payload.decision, 'decision_id': result['id'], 'decided_at': result['decided_at']}
     except psycopg.Error:
@@ -309,6 +621,19 @@ def latest_assessment(claim_id: int):
                    FROM claims.claim_assessment WHERE claim_id=%s
                    ORDER BY assessed_at DESC, id DESC LIMIT 1""", (claim_id,)
             ).fetchone()
+            if item:
+                saved_findings = (item['information_considered'] or {}).get('findings', [])
+                if saved_findings:
+                    source_evidence = conn.execute('SELECT id, evidence_description FROM claims.claim_evidence WHERE claim_id=%s', (claim_id,)).fetchall()
+                    source_docs = conn.execute('SELECT id, content_type, file_content FROM claims.claim_document WHERE claim_id=%s', (claim_id,)).fetchall()
+                    source_claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+                    confirmation = current_confirmation(conn,source_claim) if source_claim else None
+                    policy_sources = {}
+                    if confirmation and confirmation['status']=='confirmed' and (item['information_considered'] or {}).get('policy_confirmation_id') == confirmation['link']['id']:
+                        policy_sources[f"policy:{confirmation['wording']['id']}"] = confirmation['wording']['content']
+                    item['findings'] = check_saved_findings(saved_findings, source_evidence, source_docs, policy_sources)
+                else:
+                    item['findings'] = []
     except psycopg.Error:
         logger.exception('Unable to load assessment for claim %s', claim_id)
         raise HTTPException(status_code=503, detail='Assessment temporarily unavailable.') from None
@@ -342,7 +667,7 @@ def evidence_detail(request: Request, claim_id: int, evidence_id: int):
             review = None
             if is_police_report(evidence):
                 fingerprint = report_fingerprint(evidence, documents)
-                history = conn.execute('''SELECT action, reviewer_sub, reviewer_email, note, reviewed_at, evidence_fingerprint
+                history = conn.execute('''SELECT action, reviewer_sub, reviewer_email, note, reviewed_at, evidence_fingerprint, source_snapshot_id
                     FROM claims.police_investigation_review WHERE claim_id=%s AND evidence_id=%s
                     ORDER BY id DESC LIMIT 20''', (claim_id, evidence_id)).fetchall()
                 review = {'status': review_status(history[0] if history else None, fingerprint),
@@ -369,8 +694,11 @@ def submit_police_review(request: Request, claim_id: int, evidence_id: int, payl
         raise HTTPException(status_code=403, detail='Only designated police investigation reviewers may record a review.')
     try:
         with psycopg.connect(connect_timeout=5, row_factory=dict_row) as conn:
-            evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id=%s AND id=%s FOR UPDATE',
-                                    (claim_id, evidence_id)).fetchone()
+            claim = conn.execute('SELECT id FROM claims.claim WHERE id=%s FOR UPDATE', (claim_id,)).fetchone()
+            if claim is None:
+                raise HTTPException(status_code=404, detail='Claim not found.')
+            source_evidence, source_documents = lock_claim_sources(conn, claim_id)
+            evidence = next((item for item in source_evidence if item['id'] == evidence_id), None)
             if evidence is None or not is_police_report(evidence):
                 raise HTTPException(status_code=404, detail='Police report not found for this claim.')
             documents = conn.execute('SELECT * FROM claims.claim_document WHERE claim_id=%s AND evidence_id=%s ORDER BY id FOR SHARE',
@@ -388,12 +716,17 @@ def submit_police_review(request: Request, claim_id: int, evidence_id: int, payl
                 raise HTTPException(status_code=409, detail='This version is already approved.')
             if payload.action == 'withdraw' and status != 'approved':
                 raise HTTPException(status_code=409, detail='There is no current approval to withdraw.')
+            if not payload.note.strip():
+                raise HTTPException(status_code=422, detail='A reason is required for the police investigation review.')
+            snapshot_id = save_review_sources(conn, claim_id, 'police_report',
+                [item for item in source_evidence if item['id'] == evidence_id],
+                [item for item in source_documents if item['evidence_id'] == evidence_id])
             actor = request.session['user']
             action = 'approved' if payload.action == 'approve' else 'withdrawn'
             result = conn.execute('''INSERT INTO claims.police_investigation_review
-                (claim_id,evidence_id,action,reviewer_sub,reviewer_email,note,evidence_fingerprint)
-                VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id,reviewed_at''',
-                (claim_id,evidence_id,action,actor['sub'],actor.get('email'),payload.note.strip(),fingerprint)).fetchone()
+                (claim_id,evidence_id,action,reviewer_sub,reviewer_email,note,evidence_fingerprint,source_snapshot_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id,reviewed_at''',
+                (claim_id,evidence_id,action,actor['sub'],actor.get('email'),payload.note.strip(),fingerprint,snapshot_id)).fetchone()
             conn.commit()
             return {'status': action, 'review_id': result['id'], 'reviewed_at': result['reviewed_at']}
     except psycopg.Error:
@@ -401,9 +734,37 @@ def submit_police_review(request: Request, claim_id: int, evidence_id: int, payl
         raise HTTPException(status_code=503, detail='Review could not be saved. Please try again.') from None
 
 
+@app.get('/claims/{claim_id}/review-snapshots/{snapshot_id}', response_class=HTMLResponse)
+def review_snapshot(request: Request, claim_id: int, snapshot_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            snapshot = conn.execute('SELECT id,claim_id,scope,evidence,policy_context,captured_at FROM claims.review_source_snapshot WHERE id=%s AND claim_id=%s', (snapshot_id,claim_id)).fetchone()
+            if not snapshot:
+                raise HTTPException(status_code=404, detail='Review source history not found for this claim.')
+            documents = conn.execute('''SELECT id,source_document_id,evidence_id,damage_id,document_type,file_name,content_sha256
+                FROM claims.review_source_document WHERE snapshot_id=%s AND claim_id=%s ORDER BY id''', (snapshot_id,claim_id)).fetchall()
+    except psycopg.Error:
+        logger.exception('Unable to load review source history for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Review source history temporarily unavailable.') from None
+    return templates.TemplateResponse(request=request, name='review_snapshot.html', context={'claim_id':claim_id,'snapshot':snapshot,'documents':documents})
+
+
+@app.get('/claims/{claim_id}/review-snapshots/{snapshot_id}/documents/{document_id}')
+def review_snapshot_document(claim_id: int, snapshot_id: int, document_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            document = conn.execute('''SELECT file_name,content_type,file_content FROM claims.review_source_document
+                WHERE claim_id=%s AND snapshot_id=%s AND id=%s''', (claim_id,snapshot_id,document_id)).fetchone()
+    except psycopg.Error:
+        logger.exception('Unable to load historic document for claim %s', claim_id)
+        raise HTTPException(status_code=503, detail='Historic document temporarily unavailable.') from None
+    if document is None:
+        raise HTTPException(status_code=404, detail='Historic document not found for this claim.')
+    return _document_response(document, document_id)
+
+
 @app.get('/claims/{claim_id}/documents/{document_id}')
 def claim_document(claim_id: int, document_id: int):
-    import re
     try:
         with psycopg.connect(connect_timeout=5, row_factory=dict_row,
                              options='-c default_transaction_read_only=on') as conn:
@@ -416,6 +777,11 @@ def claim_document(claim_id: int, document_id: int):
         raise HTTPException(status_code=503, detail='Document temporarily unavailable.') from None
     if document is None:
         raise HTTPException(status_code=404, detail='Document not found for this claim.')
+    return _document_response(document, document_id)
+
+
+def _document_response(document, document_id):
+    import re
     kind = (document['content_type'] or '').split(';', 1)[0].strip().lower()
     # Never serve HTML, SVG or other active content under its supplied type.
     if kind.startswith('text/'):

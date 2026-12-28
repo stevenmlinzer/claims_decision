@@ -9,3 +9,9 @@ A designated reviewer can record a final **Cover** or **Do not cover** decision 
 Approving an investigation does not itself decide coverage. The current first-decision agent still extracts quotations and does not explicitly classify which party a police report favors. The schema also does not yet establish a structured claim-to-vehicle or claim-to-policy link, and the reviewer must inspect the applicable policy independently. This workflow does not implement claim payment or an appeal process.
 
 For an existing development database, apply `db/init/07-police-investigation-review.sql`, `db/init/08-claim-final-decision.sql`, and then `db/init/09-final-decision-reason.sql` with `psql -v ON_ERROR_STOP=1`, then rebuild the web container. PostgreSQL initialization files do not rerun automatically on an existing volume. Tests in `tests/test_police_review_integration.py` and `tests/test_signed_reviewer_group.py` are restricted to a disposable database named `claim-review-test-db`; never use them on the application's database.
+
+## Review queue and missing information
+
+A designated reviewer can select **More information needed** on a claim and describe what is missing, such as a video or a policy clarification. The claim appears in the **More information needed** queue filter. A reviewer can update the note or select **Move back to review** when appropriate. These actions are recorded with the reviewer and time, do not send messages, and do not erase or reverse any earlier final coverage decision. A reviewer must move the claim back to review before recording a new final decision. If an earlier final decision is returned to review, evaluation insights exclude it until a new final decision is recorded.
+
+On an existing database, apply `db/init/10-claim-review-queue.sql` after the earlier review migrations, then rebuild the web image.

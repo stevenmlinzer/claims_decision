@@ -27,6 +27,7 @@ path = f'/claims/{claim}/evidence/{report}'
 endpoint = path + '/police-review'
 client = TestClient(main.app, follow_redirects=False)
 assert client.get(path).status_code == 303
+assert client.get(f'/claims/{claim}/review-snapshots/1').status_code == 303
 assert client.post(endpoint, json={'action':'approve','expected_fingerprint':'0'*64}).status_code == 401
 
 def sign_in(groups, sub):
@@ -41,7 +42,7 @@ def fingerprint():
         docs = conn.execute('SELECT * FROM claims.claim_document WHERE claim_id=%s AND evidence_id=%s ORDER BY id', (claim,report)).fetchall()
         return report_fingerprint(e, docs)
 
-def post(action, fp, note='', path=endpoint, origin_header=origin):
+def post(action, fp, note='Reviewed the report', path=endpoint, origin_header=origin):
     return client.post(path, headers={'Origin':origin_header}, json={'action':action,'expected_fingerprint':fp,'note':note})
 
 sign_in([], 'nonreviewer')
@@ -59,16 +60,27 @@ assert post('approve', fingerprint(), path=f'/claims/{other}/evidence/{report}/p
 assert post('approve', fingerprint(), path=f'/claims/{claim}/evidence/{nonpolice}/police-review').status_code == 404
 assert post('approve','0'*64).status_code == 409
 assert post('withdraw',fingerprint()).status_code == 409
+assert post('approve',fingerprint(), note='   ').status_code == 422
 r=post('approve',fingerprint(),'<script>review note</script>')
 assert r.status_code == 200 and r.json()['status'] == 'approved'
 assert post('approve',fingerprint()).status_code == 409
 page=client.get(path).text
 assert 'Status: Approved' in page and 'reviewer-one@example.test' in page and '&lt;script&gt;' in page
 with psycopg.connect() as conn:
-    record=conn.execute('SELECT action,reviewer_sub FROM claims.police_investigation_review WHERE evidence_id=%s', (report,)).fetchone()
-    assert record == ('approved','reviewer-one')
+    record=conn.execute('SELECT action,reviewer_sub,source_snapshot_id FROM claims.police_investigation_review WHERE evidence_id=%s', (report,)).fetchone()
+    assert record[:2] == ('approved','reviewer-one') and record[2]
+    police_snapshot=record[2]
+    historical_doc=conn.execute('SELECT id,file_content FROM claims.review_source_document WHERE snapshot_id=%s ORDER BY id LIMIT 1',(police_snapshot,)).fetchone()
+    assert historical_doc
     conn.execute("UPDATE claims.claim_document SET file_content=%s WHERE evidence_id=%s",(b'modified report',report))
     conn.commit()
+snapshot_url=f'/claims/{claim}/review-snapshots/{police_snapshot}'
+assert snapshot_url in client.get(path).text
+assert client.get(snapshot_url).status_code == 200
+assert client.get(f'/claims/{other}/review-snapshots/{police_snapshot}').status_code == 404
+historic=client.get(f'{snapshot_url}/documents/{historical_doc[0]}')
+assert historic.status_code == 200 and historic.content == bytes(historical_doc[1])
+assert client.get(f'/claims/{other}/review-snapshots/{police_snapshot}/documents/{historical_doc[0]}').status_code == 404
 assert 'Changed since approval' in client.get(path).text
 assert post('withdraw',fingerprint()).status_code == 409
 sign_in(['police-investigation-reviewers'], 'reviewer-two')
@@ -83,12 +95,25 @@ class FakeResponses:
     def parse(self, **kwargs):
         self.input = json.loads(kwargs['input'][1]['content'])
         return SimpleNamespace(status='completed', model='test', output_parsed=first_decision.EvidenceSummary(
-            excerpts=[first_decision.EvidenceExcerpt(source_id=f'evidence:{nonpolice}', quote='I stopped at the stop sign')], certainty_score=50))
+            findings=[first_decision.Finding(finding='The claimant describes stopping.', sources=[first_decision.EvidenceExcerpt(source_id=f'evidence:{nonpolice}', quote='I stopped at the stop sign')])], certainty_score=50))
 
 fake=SimpleNamespace(responses=FakeResponses())
 result=first_decision.assess_claim(claim, client=fake)
 assert result['recommendation'] == 'refer_for_human_review'
 assert result['certainty_score'] == 50
+assert result['findings'][0]['sources'][0]['source_id'] == f'evidence:{nonpolice}'
+page = client.get(f'/claims?claim_id={claim}')
+assert 'The claimant describes stopping.' in page.text
+assert f'/claims/{claim}/evidence/{nonpolice}' in page.text
+assert 'I stopped at the stop sign' in page.text
+assert client.get(f'/claims/{claim}/latest-assessment').json()['findings'][0]['verified'] is True
+with psycopg.connect() as conn:
+    original = conn.execute('SELECT evidence_description FROM claims.claim_evidence WHERE id=%s', (nonpolice,)).fetchone()[0]
+    conn.execute('UPDATE claims.claim_evidence SET evidence_description=%s WHERE id=%s', ('Changed source', nonpolice))
+assert client.get(f'/claims/{claim}/latest-assessment').json()['findings'][0]['verified'] is False
+assert 'A saved finding can no longer be verified' in client.get(f'/claims?claim_id={claim}').text
+with psycopg.connect() as conn:
+    conn.execute('UPDATE claims.claim_evidence SET evidence_description=%s WHERE id=%s', (original, nonpolice))
 assert {'evidence_id':report,'status':'withdrawn'} in result['police_review_status']
 assert any('review and approve' in x for x in result['missing_information'])
 assert fake.responses.input['police_review_status'] == result['police_review_status']
@@ -103,7 +128,8 @@ def final_payload(target_claim, assessment_id, decision='cover'):
     with psycopg.connect(row_factory=dict_row) as conn:
         reports = claim_police_status(conn,target_claim)
         fp = claim_review_fingerprint(assessment_id,reports,claim_source_fingerprint(conn,target_claim))
-    return {'assessment_id':assessment_id,'decision':decision,'expected_fingerprint':fp,'acknowledged':True,'note':'Human reviewer examined the claim.'}
+        latest = conn.execute('SELECT id FROM claims.claim_review_queue_event WHERE claim_id=%s ORDER BY id DESC LIMIT 1',(target_claim,)).fetchone()
+    return {'assessment_id':assessment_id,'decision':decision,'expected_fingerprint':fp,'expected_queue_event_id':latest['id'] if latest else None,'acknowledged':True,'note':'Human reviewer examined the claim.'}
 
 assessment_id = result['id']
 final_url=f'/claims/{claim}/final-decision'
@@ -131,8 +157,15 @@ with psycopg.connect(row_factory=dict_row) as conn:
     saved=conn.execute('SELECT * FROM claims.claim_final_decision WHERE claim_id=%s',(claim,)).fetchone()
     assert saved['assessment_id']==assessment_id and saved['reviewer_sub']=='reviewer-two'
     assert saved['police_review_snapshot'][0]['status']=='approved'
+    assert saved['note']=='Human reviewer examined the claim.' and saved['source_snapshot_id']
+    decision_snapshot=saved['source_snapshot_id']
+    saved_evidence=conn.execute('SELECT evidence FROM claims.review_source_snapshot WHERE id=%s',(decision_snapshot,)).fetchone()['evidence']
+    old_statement=next(item['evidence_description'] for item in saved_evidence if item['id']==nonpolice)
     conn.execute("UPDATE claims.claim_evidence SET evidence_description=evidence_description || ' Updated.' WHERE id=%s", (nonpolice,))
     conn.commit()
+snapshot_page=client.get(f'/claims/{claim}/review-snapshots/{decision_snapshot}')
+assert snapshot_page.status_code == 200 and old_statement in snapshot_page.text
+assert f'/claims/{claim}/review-snapshots/{decision_snapshot}' in client.get(f'/claims?claim_id={claim}').text
 assert 'claim information, assessment, evidence, or police review has changed' in client.get(f'/claims?claim_id={claim}').text
 assert client.post(final_url, headers={'Origin':origin}, json=payload).status_code == 409
 changed_payload=final_payload(claim,assessment_id,'do_not_cover')

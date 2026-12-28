@@ -4,6 +4,8 @@ import json
 import os
 from datetime import date, datetime
 from decimal import Decimal
+from psycopg.types.json import Jsonb
+from policy_link import current_confirmation, matching_members
 
 
 def reviewer_group():
@@ -40,6 +42,41 @@ def _default(value):
     if isinstance(value, (date, datetime, Decimal)):
         return str(value)
     raise TypeError(f'Unsupported evidence field: {type(value).__name__}')
+
+
+def lock_claim_sources(conn, claim_id):
+    """Lock claim-owned records while recording the review and its snapshot."""
+    evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id=%s ORDER BY id FOR SHARE', (claim_id,)).fetchall()
+    docs = conn.execute('SELECT * FROM claims.claim_document WHERE claim_id=%s ORDER BY id FOR SHARE', (claim_id,)).fetchall()
+    link = conn.execute('SELECT policy_id,wording_version_id FROM claims.claim_policy_confirmation WHERE claim_id=%s ORDER BY id DESC LIMIT 1', (claim_id,)).fetchone()
+    if link:
+        claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+        matching_members(conn,claim,lock=True)
+        conn.execute('SELECT id FROM claims.mem_policy WHERE id=%s FOR SHARE', (link['policy_id'],)).fetchone()
+        conn.execute('SELECT id FROM claims.policy_wording_version WHERE id=%s FOR SHARE', (link['wording_version_id'],)).fetchone()
+    return evidence, docs
+
+
+def save_review_sources(conn, claim_id, scope, evidence, documents):
+    """Store the available source records and actual document bytes transactionally."""
+    serializable_evidence = json.loads(json.dumps(evidence, default=_default, ensure_ascii=False))
+    policy_context = None
+    if scope == 'claim':
+        claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+        confirmation = current_confirmation(conn,claim)
+        if confirmation:
+            policy_context = {'status':confirmation['status'], 'confirmation_id':confirmation['link']['id'],
+                              'reviewer':confirmation['link'].get('reviewer_email') or confirmation['link']['reviewer_sub'],
+                              'reason':confirmation['link']['reason'], 'source_snapshot':confirmation['link']['source_snapshot']}
+    snapshot = conn.execute('''INSERT INTO claims.review_source_snapshot (claim_id,scope,evidence,policy_context)
+        VALUES (%s,%s,%s,%s) RETURNING id''', (claim_id,scope,Jsonb(serializable_evidence),Jsonb(policy_context) if policy_context else None)).fetchone()
+    for doc in documents:
+        content = bytes(doc['file_content'])
+        conn.execute('''INSERT INTO claims.review_source_document
+            (snapshot_id,claim_id,source_document_id,evidence_id,damage_id,document_type,file_name,content_type,description,file_content,content_sha256)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+            (snapshot['id'],claim_id,doc['id'],doc.get('evidence_id'),doc.get('damage_id'),doc['document_type'],doc['file_name'],doc['content_type'],doc.get('description'),content,hashlib.sha256(content).hexdigest()))
+    return snapshot['id']
 
 
 def report_fingerprint(evidence, documents):
@@ -105,6 +142,10 @@ def claim_source_fingerprint(conn, claim_id):
         doc['file_content'] = hashlib.sha256(bytes(doc['file_content'])).hexdigest()
         documents.append(doc)
     body = {'claim': claim, 'members': members, 'policies': policies, 'damages': damages, 'evidence': evidence, 'documents': documents}
+    confirmation = current_confirmation(conn,claim)
+    if confirmation:
+        body['policy_confirmation'] = {'id':confirmation['link']['id'], 'status':confirmation['status'],
+                                       'source_fingerprint':confirmation['link']['source_fingerprint']}
     encoded = json.dumps(body, default=_default, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
 

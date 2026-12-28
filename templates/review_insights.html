@@ -15,8 +15,8 @@
   {% if population == 'golden' and not has_registry %}<p class="notice">The golden-case registry is not available in this database.</p>{% endif %}
   <section class="card"><h2>Decisions reviewed</h2>
     <p class="muted">{{ 'Golden test cases' if population == 'golden' else 'Non-golden claims' }} · Latest human decision per claim{% if truncated %} · Most recent 200 claims{% endif %}. This is a selected sample of reviewed claims, not proof of accuracy for all claims.</p>
-    <div class="stats"><div><strong>{{ summary.all_count }}</strong>Claims with decisions</div><div><strong>{{ summary.current_count }}</strong>Current records analyzed</div><div><strong>{{ summary.stale_count }}</strong>Changed since decision</div><div><strong>{{ summary.missing_reason }}</strong>Earlier decisions with no reason</div></div>
-    <p class="muted">Changed claims are excluded from the comparisons below. Earlier decisions without a reason remain in the counts, but have no explanation to analyze.</p>
+    <div class="stats"><div><strong>{{ summary.all_count }}</strong>Claims with decisions</div><div><strong>{{ summary.current_count }}</strong>Current records analyzed</div><div><strong>{{ summary.stale_count }}</strong>Changed or returned to review</div><div><strong>{{ summary.missing_reason }}</strong>Earlier decisions with no reason</div></div>
+    <p class="muted">Changed claims and claims returned to review after a decision are excluded from the comparisons below. Earlier decisions without a reason remain in the counts, but have no explanation to analyze.</p>
   </section>
   <section class="card"><h2>First decision and human outcome</h2>
     <p>Comparable cover or do-not-cover recommendations: <strong>{{ summary.comparable_count }}</strong> · Agreements: <strong>{{ summary.agreement_count }}</strong> · Disagreements: <strong>{{ summary.disagreement_count }}</strong>.</p>

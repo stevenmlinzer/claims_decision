@@ -33,7 +33,7 @@ page=client.get(f'/claims/{claim}/evidence/{report}')
 assert page.status_code == 200 and 'id=\"review-action\"' not in page.text
 origin={'Origin':'http://127.0.0.1:8000'}
 assert client.post(f'/claims/{claim}/evidence/{report}/police-review',headers=origin,json={'action':'approve','expected_fingerprint':'0'*64}).status_code==403
-assert client.post(f'/claims/{claim}/final-decision',headers=origin,json={'decision':'cover','assessment_id':1,'expected_fingerprint':'0'*64,'acknowledged':True,'note':'test'}).status_code==403
+assert client.post(f'/claims/{claim}/final-decision',headers=origin,json={'decision':'cover','assessment_id':1,'expected_fingerprint':'0'*64,'expected_queue_event_id':None,'acknowledged':True,'note':'test'}).status_code==403
 login(['claim-evaluators','police-investigation-reviewers'])
 assert client.get('/review-insights').status_code==200
 assert client.post('/claims/999999/evidence/999999/police-review',headers=origin,json={'action':'approve','expected_fingerprint':'0'*64}).status_code==404

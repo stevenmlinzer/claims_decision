@@ -107,9 +107,14 @@
       }
       .search {
         display: flex;
+        flex-wrap: wrap;
+        align-items: center;
         gap: 8px;
         padding: 18px 22px;
       }
+      .search input { flex: 1 1 100%; }
+      .search label { color: #52666d; font-size: 13px; }
+      .search select { flex: 1; min-width: 0; border: 1px solid #d8e2e0; border-radius: 7px; padding: 9px; font: inherit; }
       input {
         min-width: 0;
         flex: 1;
@@ -290,6 +295,13 @@
                 placeholder="Search claim ID or claimant"
                 aria-label="Search claims"
               />
+              <label for="queue-status">Review status</label>
+              <select id="queue-status" name="status">
+                <option value="all" {% if status == 'all' %}selected{% endif %}>All claims</option>
+                <option value="information_needed" {% if status == 'information_needed' %}selected{% endif %}>More information needed</option>
+                <option value="ready_for_review" {% if status == 'ready_for_review' %}selected{% endif %}>Ready for review</option>
+                <option value="decided" {% if status == 'decided' %}selected{% endif %}>Decision recorded</option>
+              </select>
               <button type="submit">Search</button>
             </form>
             <p class="muted" style="padding: 0 22px;">
@@ -298,9 +310,11 @@
             {% for claim in claims %}
             <a
               class="item {% if selected and selected.id == claim.id %}active{% endif %}"
-              href="{{ request.url_for('claims_page').include_query_params(claim_id=claim.id, q=q, page=page) }}"
+              href="{{ request.url_for('claims_page').include_query_params(claim_id=claim.id, q=q, page=page, status=status) }}"
             >
               <strong>Claim #{{ claim.id }}</strong>
+              <span class="muted">{{ {'information_needed':'More information needed','ready_for_review':'Ready for review','decided':'Decision recorded'}[claim.queue_status] }}</span>
+              <span class="muted" id="confidence-{{ claim.id }}">{% if claim.latest_confidence is not none %}First-decision confidence: {{ claim.latest_confidence }}/100{% if claim.latest_assessment_version != 'extractive-v2' %} · Earlier assessment{% endif %}{% else %}First-decision confidence: Not available{% endif %}</span>
               <span class="muted">
                 {{ claim.claimant_first_name }} {{ claim.claimant_last_name }} ·
                 {{ claim.incident_city }}, {{ claim.incident_state }}
@@ -332,7 +346,7 @@
               {% if page > 1 %}
               <a
                 class="link"
-                href="{{ request.url_for('claims_page').include_query_params(q=q,page=page-1) }}"
+                href="{{ request.url_for('claims_page').include_query_params(q=q,page=page-1,status=status) }}"
               >
                 Previous
               </a>
@@ -341,7 +355,7 @@
               {% if page * page_size < total %}
               <a
                 class="link"
-                href="{{ request.url_for('claims_page').include_query_params(q=q,page=page+1) }}"
+                href="{{ request.url_for('claims_page').include_query_params(q=q,page=page+1,status=status) }}"
               >
                 Next
               </a>
@@ -359,6 +373,30 @@
               <div class="muted">
                 {{ selected.claimant_first_name }} {{
                 selected.claimant_last_name }}
+              </div>
+              <div class="section" id="first-decision-summary">
+                <h4>First-decision assessment</h4>
+                {% if final_review.assessment %}
+                  {% if not final_review.assessment_current %}<div class="notice">Earlier assessment: its coverage wording may be unreliable. Run a current first decision before recording a final decision.</div>{% endif %}
+                  <p><strong>Recommendation: {{ {'cover':'Cover', 'do_not_cover':'Flag for refusal', 'refer_for_human_review':'Refer for human review'}.get(final_review.assessment.recommendation, final_review.assessment.recommendation) }}</strong><br />
+                  <strong>Confidence in preliminary recommendation: {{ final_review.assessment.certainty_score }}/100</strong></p>
+                  {% if final_review.policy_review_needed %}<div class="notice">This assessment does not reflect the current policy confirmation. Confirm the policy if needed and run first decision again.</div>{% endif %}
+                  <p class="muted">This is a subjective, uncalibrated estimate of confidence in the recommendation. For a referral, it is not the probability of coverage.</p>
+                  {% if final_review.findings %}
+                    <h4>AI findings and sources</h4>
+                    <p class="muted">The application checks that each quotation appears in a source for this claim. A reviewer must decide whether the quotation supports the finding and whether the source is reliable.</p>
+                    {% for finding in final_review.findings %}
+                      {% if finding.verified %}
+                        <p>{{ finding.finding }}</p>
+                        <ul>{% for source in finding.sources %}{% set parts = source.source_id.split(':') %}
+                          <li><a class="link" href="{% if parts[0] == 'policy' %}/policy-wording/{{ parts[1] }}{% else %}/claims/{{ selected.id }}/{{ 'evidence' if parts[0] == 'evidence' else 'documents' }}/{{ parts[1] }}{% endif %}">{{ source.source_id }}</a>: “{{ source.quote }}”</li>
+                        {% endfor %}</ul>
+                      {% else %}<p class="notice">A saved finding can no longer be verified against this claim's current sources. Run first decision again or review the source manually.</p>{% endif %}
+                    {% endfor %}
+                  {% elif 'findings' not in final_review.assessment.information_considered %}
+                    <p class="muted">This assessment predates sourced findings. Run first decision again to generate them.</p>
+                  {% else %}<p class="muted">No sourced findings were available for this assessment.</p>{% endif %}
+                {% else %}<p>No saved first-decision assessment yet.</p>{% endif %}
               </div>
               <div class="section">
                 <h4>Member verification</h4>
@@ -401,10 +439,12 @@
               <div class="section">
                 <h4>Member policies</h4>
                 {% if policies %}
-                <p class="muted">
-                  These policies belong to the matched member. The claim does
-                  not identify the applicable vehicle or policy.
-                </p>
+                <p class="muted">These candidate policies belong to the matched member. Confirming a link does not establish coverage.</p>
+                {% if policy_confirmation and policy_confirmation.status == 'confirmed' %}
+                  <p><strong>Confirmed policy #{{ policy_confirmation.policy.id }}</strong> · {{ policy_confirmation.wording.version_label }}{% if policy_confirmation.wording.is_test %} · Synthetic test wording{% endif %}<br />Confirmed by {{ policy_confirmation.link.reviewer_email or policy_confirmation.link.reviewer_sub }} · {{ policy_confirmation.link.confirmed_at }}<br />Reason: {{ policy_confirmation.link.reason }}</p>
+                {% elif policy_confirmation and policy_confirmation.status == 'revoked' %}<div class="notice">The earlier policy confirmation was withdrawn.</div>{% elif policy_confirmation %}<div class="notice">The previously confirmed policy link is stale because its underlying information changed. Confirm it again before relying on it.</div>{% else %}<p>No policy and wording version have been confirmed.</p>{% endif %}
+                {% if queue.can_review and policy_confirmation and policy_confirmation.status != 'revoked' %}<p><label for="policy-withdraw-reason">Reason to withdraw the confirmation</label><br /><textarea id="policy-withdraw-reason" maxlength="2000" rows="2" style="width:100%;box-sizing:border-box"></textarea><br /><button type="button" id="withdraw-policy">Withdraw policy confirmation</button></p><p id="policy-withdraw-message" role="alert"></p>{% endif %}
+                {% if policy_confirmation_history %}<details><summary>Policy confirmation history</summary>{% for item in policy_confirmation_history %}<p><a class="link" href="/claims/{{ selected.id }}/policy-confirmations/{{ item.id }}">Policy #{{ item.policy_id }} · Confirmation #{{ item.id }}</a> · {{ item.reviewer_email or item.reviewer_sub }} · {{ item.confirmed_at }}{% if item.revoked_at %} · Withdrawn{% endif %}<br />{{ item.reason }}{% if item.withdrawn_reason %}<br />Withdrawal reason: {{ item.withdrawn_reason }}{% endif %}</p>{% endfor %}</details>{% endif %}
                 {% for p in policies %}
                 <div class="card">
                   <strong>
@@ -429,6 +469,20 @@
                   No policies available for a unique member match.
                 </p>
                 {% endif %}
+                {% if queue.can_review and policies and policy_wording_versions %}
+                  <h5>Suggest and confirm a policy</h5>
+                  <p class="muted">Enter the incident vehicle from the claim evidence. The list will show policies matching its make, model and year. Review the wording and record why it applies.</p>
+                  <label for="vehicle-make">Incident vehicle make</label><input id="vehicle-make" maxlength="100" />
+                  <label for="vehicle-model">Model</label><input id="vehicle-model" maxlength="100" />
+                  <label for="vehicle-year">Year</label><input id="vehicle-year" type="number" min="1886" max="2100" />
+                  <p><label for="candidate-policy">Matching member policy</label>
+                  <select id="candidate-policy"><option value="">Enter the vehicle details</option>{% for p in policies %}<option value="{{ p.id }}" data-make="{{ p.car_make or '' }}" data-model="{{ p.car_model or '' }}" data-year="{{ p.car_year or '' }}" hidden>Policy #{{ p.id }} · {{ p.car_year or '' }} {{ p.car_make or '' }} {{ p.car_model or '' }}</option>{% endfor %}</select></p>
+                  <p><label for="wording-version">Wording version</label><select id="wording-version"><option value="">Choose a version</option>{% for v in policy_wording_versions %}<option value="{{ v.id }}">{{ v.version_label }}{% if v.is_test %} · TEST ONLY{% endif %} · {{ v.effective_from }} to {{ v.effective_to }}</option>{% endfor %}</select></p>
+                  {% for v in policy_wording_versions %}<p><a class="link" href="/policy-wording/{{ v.id }}" target="_blank" rel="noopener noreferrer">Read {{ v.version_label }}{% if v.is_test %} (test only){% endif %}</a></p>{% endfor %}
+                  <label for="policy-reason">Reason and evidence for the vehicle and version (required)</label><textarea id="policy-reason" maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
+                  <p><label><input type="checkbox" id="policy-ack" /> I checked the vehicle, policy, wording version, and incident date in the company's Pacific time zone.</label></p>
+                  <p><button type="button" id="confirm-policy">Confirm policy and wording</button></p><p id="policy-message" role="alert"></p>
+                {% elif queue.can_review and policies %}<p class="muted">No wording version is available for this incident date. Add an applicable version before confirming a policy.</p>{% endif %}
               </div>
               <div class="section">
                 <h4>Damage estimates</h4>
@@ -477,6 +531,37 @@
                 <p class="muted">No documents recorded.</p>
                 {% endfor %}
               </div>
+              <div class="section" id="phrase-analysis">
+                <h4>Ask about the claim and its documents</h4>
+                {% if queue.can_review %}
+                  <p class="muted">The AI can use this claim, its evidence and text documents, its confirmed policy wording, and corporate documents you select. Answers are temporary and must be checked against their sources. A model call may incur a charge.</p>
+                  {% if corporate_versions %}<p>Select corporate documents to include:</p>{% for doc in corporate_versions %}<p><label><input type="checkbox" class="corporate-choice" value="{{ doc.id }}" /> {{ doc.document_name }} · {{ doc.version_label }}{% if doc.is_test %} · TEST ONLY{% endif %}</label> <a class="link" href="/corporate-documents/{{ doc.id }}" target="_blank" rel="noopener noreferrer">Read</a></p>{% endfor %}{% else %}<p class="muted">No applicable corporate documents are available.</p>{% endif %}
+                  <label for="phrase-question">Question about the sources</label><textarea id="phrase-question" maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
+                  <p><button type="button" id="ask-phrase">Analyze question</button></p><div id="phrase-result" role="status" aria-live="polite"></div>
+                  {% if selected_is_golden %}
+                  <details><summary>Add a corporate document for golden-set testing</summary><p class="muted">Paste synthetic test text only. Each saved version is available only for golden-set claims.</p>
+                    <p><label for="corporate-name">Document name</label><input id="corporate-name" maxlength="200" /> <label for="corporate-version">Version</label><input id="corporate-version" maxlength="100" /></p>
+                    <label for="corporate-source">Source of this test document</label><input id="corporate-source" maxlength="1000" />
+                    <p><label for="corporate-content">Document text</label><textarea id="corporate-content" maxlength="100000" rows="5" style="width:100%;box-sizing:border-box"></textarea></p>
+                    <p><label for="corporate-start">Effective from (optional)</label><input id="corporate-start" type="date" /> <label for="corporate-end">Effective through (optional)</label><input id="corporate-end" type="date" /></p>
+                    <button type="button" id="add-corporate">Save test document version</button><p id="corporate-message" role="alert"></p>
+                  </details>{% endif %}
+                {% else %}<p class="muted">Only designated reviewers can ask questions about these sources.</p>{% endif %}
+              </div>
+              <div class="section" id="review-queue">
+                <h4>Review queue</h4>
+                <p><strong>Status: {{ {'information_needed':'More information needed','ready_for_review':'Ready for review','decision_recorded':'Decision recorded'}[queue.status] }}</strong></p>
+                {% if queue.status == 'information_needed' %}<p>Information needed: {{ queue.history[0].reason }}</p>{% endif %}
+                <p class="muted">Recording a queue status does not send a request to anyone or change a previously recorded coverage decision.</p>
+                {% if queue.can_review %}
+                  <label for="queue-reason">Information needed or review note (up to 2,000 characters)</label><br />
+                  <textarea id="queue-reason" maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
+                  <p><button type="button" class="queue-action" data-action="request_information">{% if queue.status == 'information_needed' %}Update information needed{% else %}More information needed{% endif %}</button>
+                  {% if queue.status == 'information_needed' %}<button type="button" class="queue-action" data-action="ready_for_review">Move back to review</button>{% endif %}</p>
+                  <p id="queue-message" role="alert"></p>
+                {% else %}<p class="muted">Only designated reviewers can update the review queue.</p>{% endif %}
+                {% if queue.history %}<details><summary>Queue history</summary>{% for item in queue.history %}<p>{{ {'information_needed':'More information needed','ready_for_review':'Moved back to review','decision_recorded':'Final decision recorded'}[item.event_type] }} · {{ item.reviewer_email or item.reviewer_sub }} · {{ item.recorded_at }}{% if item.reason %}<br />{{ item.reason }}{% endif %}<br />{% if item.source_snapshot_id %}<a class="link" href="/claims/{{ selected.id }}/review-snapshots/{{ item.source_snapshot_id }}">View evidence and document versions</a>{% else %}<span class="muted">Historical source versions were not saved for this earlier action.</span>{% endif %}</p>{% endfor %}</details>{% endif %}
+              </div>
               <div class="section" id="human-final-review">
                 <h4>Human coverage decision</h4>
                 <div class="notice">A designated reviewer makes the final coverage decision. A police-investigation approval is a separate action.</div>
@@ -485,6 +570,7 @@
                   <p><strong>Last recorded decision: {{ 'Cover' if decision.decision == 'cover' else 'Do not cover' }}</strong><br />
                   <span class="muted">{{ decision.reviewer_email or decision.reviewer_sub }} · {{ decision.decided_at }} · Assessment #{{ decision.assessment_id }}</span></p>
                   {% if decision.note %}<p>{{ decision.note }}</p>{% endif %}
+                  {% if decision.source_snapshot_id %}<p><a class="link" href="/claims/{{ selected.id }}/review-snapshots/{{ decision.source_snapshot_id }}">View evidence and document versions for this decision</a></p>{% else %}<p class="muted">Historical source versions were not saved for this earlier decision.</p>{% endif %}
                   {% if final_review.has_changed %}<div class="notice">The claim information, assessment, evidence, or police review has changed since this decision was recorded. A reviewer should examine the changes.</div>{% endif %}
                 {% else %}<p>No final coverage decision has been recorded.</p>{% endif %}
                 {% if final_review.assessment %}
@@ -497,8 +583,10 @@
                     {% endfor %}
                   {% else %}<p class="muted">No police reports are linked to this claim.</p>{% endif %}
                   {% if not final_review.can_review %}<p class="muted">Only designated reviewers may record a final decision. If you were recently added to the reviewer group, sign out and sign in again.</p>
+                  {% elif final_review.policy_review_needed %}<div class="notice">The policy confirmation is stale or not reflected in this assessment. Confirm the policy and run first decision again.</div>
                   {% elif not final_review.assessment_current %}<p>Run a current first-decision assessment to continue.</p>
                   {% elif not final_review.reports_approved %}<div class="notice">Every police report on this claim must have a current reviewer approval before a final coverage decision can be recorded.</div>
+                  {% elif queue.status == 'information_needed' %}<div class="notice">This claim is waiting for information. Move it back to review before recording a final coverage decision.</div>
                   {% else %}
                     <label for="final-note">Reason for your final decision (required, up to 2,000 characters)</label><br />
                     <textarea id="final-note" required maxlength="2000" rows="3" style="width:100%;box-sizing:border-box"></textarea>
@@ -508,7 +596,7 @@
                   {% endif %}
                 {% else %}<p>Run the first-decision assessment before recording a final coverage decision.</p>{% endif %}
                 {% if final_review.history|length > 1 %}
-                  <details><summary>Earlier coverage decisions</summary>{% for item in final_review.history[1:] %}<p>{{ 'Cover' if item.decision == 'cover' else 'Do not cover' }} · {{ item.reviewer_email or item.reviewer_sub }} · {{ item.decided_at }} · Assessment #{{ item.assessment_id }}{% if item.note %}<br />{{ item.note }}{% endif %}</p>{% endfor %}</details>
+                  <details><summary>Earlier coverage decisions</summary>{% for item in final_review.history[1:] %}<p>{{ 'Cover' if item.decision == 'cover' else 'Do not cover' }} · {{ item.reviewer_email or item.reviewer_sub }} · {{ item.decided_at }} · Assessment #{{ item.assessment_id }}{% if item.note %}<br />{{ item.note }}{% endif %}<br />{% if item.source_snapshot_id %}<a class="link" href="/claims/{{ selected.id }}/review-snapshots/{{ item.source_snapshot_id }}">View evidence and document versions</a>{% else %}<span class="muted">Historical source versions were not saved for this earlier decision.</span>{% endif %}</p>{% endfor %}</details>
                 {% endif %}
               </div>
             </div>
@@ -520,7 +608,99 @@
       </div>
     </main>
     <script>
-      {% if selected and final_review and final_review.assessment and final_review.assessment_current and final_review.can_review and final_review.reports_approved %}
+      {% if selected and queue and queue.can_review %}
+      document.getElementById('ask-phrase').addEventListener('click', async event => {
+        const button=event.currentTarget, result=document.getElementById('phrase-result');
+        result.textContent='Analyzing the selected sources…'; button.disabled=true;
+        try {
+          const response=await fetch('/claims/{{ selected.id }}/phrase-analysis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:document.getElementById('phrase-question').value,corporate_ids:[...document.querySelectorAll('.corporate-choice:checked')].map(item=>Number(item.value))})});
+          const data=await response.json();
+          if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Enter a question.');
+          result.textContent='';
+          const disclaimer=document.createElement('p'); disclaimer.textContent='The reviewer must check whether each quotation supports the finding and whether its source is credible.'; result.appendChild(disclaimer);
+          if (data.unanswered) {const note=document.createElement('p'); note.textContent='The selected sources did not fully answer the question.'; result.appendChild(note);}
+          for (const finding of data.findings) {
+            const paragraph=document.createElement('p'); paragraph.textContent=finding.finding;
+            for (const source of finding.sources) {
+              const match=/^(claim|evidence|evidence_record|damage|document|policy|corporate):(\d+)$/.exec(source.source_id); if (!match) continue;
+              paragraph.appendChild(document.createElement('br')); const link=document.createElement('a'); link.className='link'; link.textContent=source.source_id;
+              link.href=match[1]==='claim' ? `/claims/${match[2]}/source` : match[1]==='policy' ? `/policy-wording/${match[2]}` : match[1]==='corporate' ? `/corporate-documents/${match[2]}` : match[1]==='evidence_record' ? `/claims/{{ selected.id }}/evidence/${match[2]}/source-record` : match[1]==='damage' ? `/claims/{{ selected.id }}/damage/${match[2]}/source-record` : `/claims/{{ selected.id }}/${match[1]==='evidence' ? 'evidence' : 'documents'}/${match[2]}`;
+              paragraph.appendChild(link); paragraph.appendChild(document.createTextNode(`: “${source.quote}”`));
+            }
+            result.appendChild(paragraph);
+          }
+        } catch (error) { result.textContent=error.message || 'Unable to analyze the question.'; }
+        button.disabled=false;
+      });
+      {% if selected_is_golden %}
+      document.getElementById('add-corporate').addEventListener('click', async event => {
+        const button=event.currentTarget, message=document.getElementById('corporate-message'); button.disabled=true;
+        try {
+          const response=await fetch('/corporate-documents/test-version',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({document_name:document.getElementById('corporate-name').value,version_label:document.getElementById('corporate-version').value,source_description:document.getElementById('corporate-source').value,content:document.getElementById('corporate-content').value,effective_from:document.getElementById('corporate-start').value || null,effective_to:document.getElementById('corporate-end').value || null})});
+          if (response.ok) {window.location.reload(); return;}
+          const data=await response.json(); message.textContent=typeof data.detail === 'string' ? data.detail : 'Enter the required document details.';
+        } catch (_) {message.textContent='Unable to save the document.';}
+        button.disabled=false;
+      });
+      {% endif %}
+      {% endif %}
+      {% if selected and queue and queue.can_review and policy_confirmation and policy_confirmation.status != 'revoked' %}
+      document.getElementById('withdraw-policy').addEventListener('click', async event => {
+        const message = document.getElementById('policy-withdraw-message');
+        const button = event.currentTarget; button.disabled = true;
+        try {
+          const response = await fetch('/claims/{{ selected.id }}/policy-revocation', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmation_id:{{ policy_confirmation.link.id }},reason:document.getElementById('policy-withdraw-reason').value})});
+          if (response.ok) { window.location.reload(); return; }
+          const data = await response.json(); message.textContent = typeof data.detail === 'string' ? data.detail : 'Enter a reason.';
+        } catch (_) { message.textContent = 'Unable to withdraw the confirmation.'; }
+        button.disabled = false;
+      });
+      {% endif %}
+      {% if selected and queue and queue.can_review and policies and policy_wording_versions %}
+      (() => {
+        const make = document.getElementById('vehicle-make'), model = document.getElementById('vehicle-model'), year = document.getElementById('vehicle-year');
+        const candidates = document.getElementById('candidate-policy');
+        const normalize = value => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+        function suggest() {
+          for (const option of [...candidates.options].slice(1)) {
+            option.hidden = !(normalize(make.value) && normalize(model.value) && year.value && normalize(option.dataset.make) === normalize(make.value) && normalize(option.dataset.model) === normalize(model.value) && option.dataset.year === year.value);
+          }
+          if (candidates.selectedOptions[0]?.hidden) candidates.value = '';
+        }
+        [make, model, year].forEach(field => field.addEventListener('input', suggest));
+        document.getElementById('confirm-policy').addEventListener('click', async event => {
+          const message = document.getElementById('policy-message');
+          const button = event.currentTarget; button.disabled = true; message.textContent = '';
+          try {
+            const response = await fetch('/claims/{{ selected.id }}/policy-confirmation', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({policy_id:Number(candidates.value), wording_version_id:Number(document.getElementById('wording-version').value), vehicle_make:make.value, vehicle_model:model.value, vehicle_year:Number(year.value), reason:document.getElementById('policy-reason').value, acknowledged:document.getElementById('policy-ack').checked})});
+            if (response.ok) { window.location.reload(); return; }
+            const data = await response.json(); message.textContent = typeof data.detail === 'string' ? data.detail : 'Enter the vehicle, matching policy, version and reason.';
+          } catch (_) { message.textContent = 'Unable to confirm the policy. Please try again.'; }
+          button.disabled = false;
+        });
+      })();
+      {% endif %}
+      {% if selected and queue and queue.can_review %}
+      document.querySelectorAll('.queue-action').forEach((button) => button.addEventListener('click', async () => {
+        const message = document.getElementById('queue-message');
+        const buttons = document.querySelectorAll('.queue-action');
+        const reason = document.getElementById('queue-reason').value.trim();
+        if (button.dataset.action === 'request_information' && !reason) { message.textContent = 'Please describe the information needed.'; document.getElementById('queue-reason').focus(); return; }
+        message.textContent = '';
+        buttons.forEach(item => item.disabled = true);
+        try {
+          const response = await fetch('/claims/{{ selected.id }}/review-queue', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: button.dataset.action, reason: reason, expected_event_id: {{ queue.latest_event_id | tojson }}})
+          });
+          if (response.ok) { window.location.reload(); return; }
+          const body = await response.json().catch(() => ({}));
+          message.textContent = typeof body.detail === 'string' ? body.detail : 'Unable to update the queue. Please try again.';
+        } catch (error) { message.textContent = 'Unable to update the queue. Please try again.'; }
+        buttons.forEach(item => item.disabled = false);
+      }));
+      {% endif %}
+      {% if selected and final_review and final_review.assessment and final_review.assessment_current and not final_review.policy_review_needed and final_review.can_review and final_review.reports_approved and queue.status != 'information_needed' %}
       document.querySelectorAll('.final-coverage-action').forEach((button) => button.addEventListener('click', async () => {
         const message = document.getElementById('final-message');
         const buttons = document.querySelectorAll('.final-coverage-action');
@@ -532,7 +712,7 @@
           const response = await fetch('/claims/{{ selected.id }}/final-decision', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({decision: button.dataset.decision, assessment_id: {{ final_review.assessment.id }},
-              expected_fingerprint: {{ final_review.fingerprint | tojson }}, acknowledged: true, note: document.getElementById('final-note').value})
+              expected_fingerprint: {{ final_review.fingerprint | tojson }}, expected_queue_event_id: {{ queue.latest_event_id | tojson }}, acknowledged: true, note: document.getElementById('final-note').value})
           });
           if (response.ok) { window.location.reload(); return; }
           const body = await response.json().catch(() => ({}));
@@ -561,11 +741,39 @@
       function showAssessment(element, data) {
         const label = {cover:'Cover', do_not_cover:'Flag for refusal', refer_for_human_review:'Refer for human review'}[data.recommendation] || data.recommendation;
         const isLegacy = data.assessment_version !== 'extractive-v2';
+        const confidence = document.getElementById(`confidence-${data.claim_id}`);
+        if (confidence) confidence.textContent = `First-decision confidence: ${data.certainty_score}/100${isLegacy ? ' · Earlier assessment' : ''}`;
         const warning = isLegacy ? 'Earlier assessment: its generated narrative may incorrectly claim that coverage was confirmed. No claim-to-policy link was verified. Treat it as unverified and rerun or review manually.\n\n' : '';
         const excerpts = (data.evidence_excerpts || []).map(item => `${item.source_id}: “${item.quote}”`).join('\n');
         const legacyDetails = isLegacy ? `\nEarlier supporting evidence: ${(data.supporting_evidence || []).join('; ') || 'None identified'}\nEarlier conflicting evidence: ${(data.conflicting_evidence || []).join('; ') || 'None identified'}\n` : '';
-        const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}\n\nSource excerpts (not independently verified):\n${excerpts || 'No verified excerpts available'}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nSources: ${(data.evidence_references || []).join(', ') || 'None'}\nConfidence in preliminary recommendation: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
+        const earlierExcerpts = data.findings && data.findings.length ? '' : `\n\nEarlier source excerpts (verify against source):\n${excerpts || 'None available'}`;
+        const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}${earlierExcerpts}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nConfidence in preliminary recommendation: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
         showReferenceText(element, text, data.claim_id);
+        if (data.findings && data.findings.length) {
+          const heading = document.createElement('p');
+          heading.textContent = 'AI findings and checked quotations (the reviewer must judge whether each quotation supports the finding):';
+          element.appendChild(heading);
+          for (const finding of data.findings) {
+            const paragraph = document.createElement('p');
+            if (!finding.verified) {
+              paragraph.textContent = 'A saved finding can no longer be verified against this claim’s current sources. Run first decision again or review manually.';
+            } else {
+              paragraph.textContent = finding.finding;
+              for (const source of finding.sources) {
+                const match = /^(evidence|document|policy):(\d+)$/.exec(source.source_id);
+                if (!match) continue;
+                paragraph.appendChild(document.createElement('br'));
+                const link = document.createElement('a');
+                link.className = 'link';
+                link.href = match[1] === 'policy' ? `/policy-wording/${match[2]}` : `/claims/${encodeURIComponent(data.claim_id)}/${match[1] === 'evidence' ? 'evidence' : 'documents'}/${match[2]}`;
+                link.textContent = source.source_id;
+                paragraph.appendChild(link);
+                paragraph.appendChild(document.createTextNode(`: “${source.quote}”`));
+              }
+            }
+            element.appendChild(paragraph);
+          }
+        }
       }
       document.querySelectorAll('.run-decision').forEach((button) => {
         button.addEventListener('click', async () => {

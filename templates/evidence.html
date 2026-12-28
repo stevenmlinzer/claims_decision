@@ -43,8 +43,8 @@
     <p class="helper">Review the account above and all related documents before approving. Approval applies to this version of this police report and its linked documents; it is not a final coverage decision. If the report or its linked documents change, it must be reviewed again.</p>
     {% if review.can_review %}
       {% if review.has_content %}
-      <label for="review-note">Review note (optional, up to 2,000 characters)</label>
-      <textarea id="review-note" maxlength="2000"></textarea>
+      <label for="review-note">Reason for your review (required, up to 2,000 characters)</label>
+      <textarea id="review-note" required maxlength="2000"></textarea>
       <p><button type="button" id="review-action" data-action="{% if review.status == 'approved' %}withdraw{% else %}approve{% endif %}">{% if review.status == 'approved' %}Withdraw approval{% else %}Approve investigation{% endif %}</button></p>
       <p id="review-message" class="error" role="alert"></p>
       {% else %}<p class="helper">A report account or linked document is required before approval.</p>{% endif %}
@@ -52,7 +52,7 @@
     {% if review.history %}
     <h3>Review history</h3>
     {% for event in review.history %}
-      <div class="history-item"><p><strong>{{ 'Approved' if event.action == 'approved' else 'Approval withdrawn' }}</strong> by {{ event.reviewer_email or event.reviewer_sub }} · {{ event.reviewed_at }}{% if event.evidence_fingerprint != review.fingerprint %} · Earlier report version{% endif %}</p>{% if event.note %}<p>{{ event.note }}</p>{% endif %}</div>
+      <div class="history-item"><p><strong>{{ 'Approved' if event.action == 'approved' else 'Approval withdrawn' }}</strong> by {{ event.reviewer_email or event.reviewer_sub }} · {{ event.reviewed_at }}{% if event.evidence_fingerprint != review.fingerprint %} · Earlier report version{% endif %}</p>{% if event.note %}<p>{{ event.note }}</p>{% endif %}{% if event.source_snapshot_id %}<p><a href="/claims/{{ claim_id }}/review-snapshots/{{ event.source_snapshot_id }}">View report and document versions</a></p>{% else %}<p class="helper">Historical source versions were not saved for this earlier review.</p>{% endif %}</div>
     {% endfor %}
     {% endif %}
   </section>
