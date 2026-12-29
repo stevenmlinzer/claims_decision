@@ -374,6 +374,14 @@
                 {{ selected.claimant_first_name }} {{
                 selected.claimant_last_name }}
               </div>
+              {% if queue and queue.can_review %}
+              <div class="section" id="mock-source-review">
+                <h4>Review mock sources</h4>
+                <p class="muted">These test records are a snapshot and may differ from the current claim. Policy candidates are not confirmed coverage.</p>
+                <button type="button" id="view-mock-sources" data-claim-id="{{ selected.id }}">View mock sources</button>
+                <pre id="mock-sources-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+              </div>
+              {% endif %}
               <div class="section" id="first-decision-summary">
                 <h4>First-decision assessment</h4>
                 {% if final_review.assessment %}
@@ -775,6 +783,25 @@
           }
         }
       }
+      const mockSourcesButton = document.getElementById('view-mock-sources');
+      if (mockSourcesButton) mockSourcesButton.addEventListener('click', async () => {
+        const result = document.getElementById('mock-sources-result');
+        mockSourcesButton.disabled = true;
+        result.textContent = 'Loading mock sources…';
+        try {
+          const response = await fetch(`/claims/${encodeURIComponent(mockSourcesButton.dataset.claimId)}/mock-sources`, {method:'POST'});
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || 'Mock sources are unavailable.');
+          const claim = data.claim.untrusted_evidence.claim;
+          const documents = data.documents.documents || [];
+          const policies = data.candidate_policies.candidate_policies || [];
+          const documentLines = documents.map(item => `• ${item.file_name || 'Unnamed document'}`);
+          const policyLines = policies.map(item => `• Policy #${item.id}: ${[item.car_year,item.car_make,item.car_model].filter(Boolean).join(' ')}`);
+          result.textContent = `Claim #${claim.id}: ${claim.claimant_first_name || ''} ${claim.claimant_last_name || ''}\n\nDocuments:\n${documentLines.join('\n') || 'None'}\n\nCandidate policies (not confirmed):\n${policyLines.join('\n') || 'None'}`;
+        } catch (error) {
+          result.textContent = error.message || 'Mock sources are unavailable.';
+        } finally { mockSourcesButton.disabled = false; }
+      });
       document.querySelectorAll('.run-decision').forEach((button) => {
         button.addEventListener('click', async () => {
           const result = document.getElementById(`decision-${button.dataset.claimId}`);

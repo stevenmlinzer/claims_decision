@@ -1,3 +1,5 @@
+name: web
+
 services:
   web:
     build: .
@@ -5,6 +7,8 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./main.py:/app/main.py:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/app.key:/run/secrets/mcp-app.key:ro
+    networks: [default, mcp_boundary]
     command:
       - uvicorn
       - main:app
@@ -15,10 +19,7 @@ services:
       - --no-access-log
     restart: unless-stopped
     logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      driver: journald
     environment:
       PGHOST: db
       PGPORT: "5432"
@@ -36,9 +37,13 @@ services:
       INSURANCE_TIMEZONE: ${INSURANCE_TIMEZONE:-}
       EVALUATOR_GROUP: ${EVALUATOR_GROUP:-claim-evaluators}
       FIRST_DECISION_ENABLED: ${FIRST_DECISION_ENABLED:-false}
+      MCP_BOUNDARY_URL: http://boundary:8000
+      MCP_APP_KEY_FILE: /run/secrets/mcp-app.key
   db:
     image: postgres:17
     restart: unless-stopped
+    logging:
+      driver: journald
     environment:
       POSTGRES_DB: capstone
       POSTGRES_USER: capstone
@@ -55,3 +60,8 @@ services:
 
 volumes:
     postgres_data:
+
+networks:
+  mcp_boundary:
+    external: true
+    name: claimdesk-mcp-prototype_boundary_private

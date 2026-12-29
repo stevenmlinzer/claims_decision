@@ -1,0 +1,80 @@
+name: claimdesk-mcp-prototype
+x-hardening: &hardening
+  restart: unless-stopped
+  logging:
+    driver: journald
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+services:
+  claims:
+    <<: *hardening
+    image: claimdesk-mock-claims
+    build: {context: ., target: claims}
+    environment:
+      MOCK_SERVICE: claims
+      MOCK_DATA_DIR: /data
+      SERVICE_KEY_FILE: /run/secrets/claims.key
+      GATEWAY_VERIFY_URL: http://boundary:8000/internal/authorize-read
+      MOCK_PORT: "8001"
+      MOCK_BIND_HOST: 0.0.0.0
+    volumes:
+      - ${MOCK_DATA_DIR:-/home/ubuntu/.local/share/claimdesk-mcp-scoped/by-claim}/claims:/data:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/claims.key:/run/secrets/claims.key:ro
+    networks: [claims_private]
+  documents:
+    <<: *hardening
+    image: claimdesk-mock-documents
+    build: {context: ., target: documents}
+    environment:
+      MOCK_SERVICE: documents
+      MOCK_DATA_DIR: /data
+      SERVICE_KEY_FILE: /run/secrets/documents.key
+      GATEWAY_VERIFY_URL: http://boundary:8000/internal/authorize-read
+      MOCK_PORT: "8002"
+      MOCK_BIND_HOST: 0.0.0.0
+    volumes:
+      - ${MOCK_DATA_DIR:-/home/ubuntu/.local/share/claimdesk-mcp-scoped/by-claim}/documents:/data:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/documents.key:/run/secrets/documents.key:ro
+    networks: [documents_private]
+  policies:
+    <<: *hardening
+    image: claimdesk-mock-policies
+    build: {context: ., target: policies}
+    environment:
+      MOCK_SERVICE: policies
+      MOCK_DATA_DIR: /data
+      SERVICE_KEY_FILE: /run/secrets/policies.key
+      GATEWAY_VERIFY_URL: http://boundary:8000/internal/authorize-read
+      MOCK_PORT: "8003"
+      MOCK_BIND_HOST: 0.0.0.0
+    volumes:
+      - ${MOCK_DATA_DIR:-/home/ubuntu/.local/share/claimdesk-mcp-scoped/by-claim}/policies:/data:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/policies.key:/run/secrets/policies.key:ro
+    networks: [policies_private]
+  boundary:
+    <<: *hardening
+    image: claimdesk-mcp-boundary
+    build: {context: ., target: boundary}
+    environment:
+      MCP_TRANSPORT: streamable-http
+      CLAIMS_MOCK_URL: http://claims:8001
+      DOCUMENTS_MOCK_URL: http://documents:8002
+      POLICIES_MOCK_URL: http://policies:8003
+      APP_KEY_FILE: /run/secrets/app.key
+      CLAIMS_KEY_FILE: /run/secrets/claims.key
+      DOCUMENTS_KEY_FILE: /run/secrets/documents.key
+      POLICIES_KEY_FILE: /run/secrets/policies.key
+    volumes:
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/app.key:/run/secrets/app.key:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/claims.key:/run/secrets/claims.key:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/documents.key:/run/secrets/documents.key:ro
+      - ${SCOPING_SECRETS_DIR:-/home/ubuntu/.local/share/claimdesk-scoping-credentials}/policies.key:/run/secrets/policies.key:ro
+    depends_on: [claims, documents, policies]
+    networks: [claims_private, documents_private, policies_private, boundary_private]
+networks:
+  claims_private: {internal: true}
+  documents_private: {internal: true}
+  policies_private: {internal: true}
+  boundary_private: {internal: true}

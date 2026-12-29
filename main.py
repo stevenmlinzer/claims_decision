@@ -19,6 +19,7 @@ from first_decision import check_saved_findings
 from policy_link import current_confirmation, is_golden_claim, confirm_policy, PolicyLinkError
 from phrase_analysis import analyze_phrase, claim_source_text
 from first_decision import AssessmentError
+from activity_log import emit, workflow
 
 import psycopg
 from psycopg.rows import dict_row
@@ -30,6 +31,12 @@ app = FastAPI(title="Auto Claims Website")
 
 from auth import configure_auth
 configure_auth(app)
+
+
+@app.on_event('startup')
+def log_service_startup():
+    emit('service.started', service='web')
+
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -297,7 +304,8 @@ def run_phrase_analysis(request: Request, claim_id: int, payload: PhraseAnalysis
     if not payload.question.strip() or any(item <= 0 for item in payload.corporate_ids):
         raise HTTPException(status_code=422, detail='Enter a question and valid document selections.')
     try:
-        return analyze_phrase(claim_id,payload.question.strip(),payload.corporate_ids)
+        with workflow('phrase_analysis', claim_id):
+            return analyze_phrase(claim_id,payload.question.strip(),payload.corporate_ids)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except AssessmentError as exc:
@@ -305,6 +313,21 @@ def run_phrase_analysis(request: Request, claim_id: int, payload: PhraseAnalysis
     except Exception:
         logger.exception('Question analysis failed for claim %s', claim_id)
         raise HTTPException(status_code=503, detail='Question analysis failed; please try again or review manually.') from None
+
+
+@app.post('/claims/{claim_id}/mock-sources')
+async def scoped_mock_sources(request: Request, claim_id: int):
+    """Review-only prototype: one claim assignment, revoked after retrieval."""
+    if not can_review(request.session):
+        raise HTTPException(status_code=403, detail='Only designated reviewers may review mock sources.')
+    if claim_id <= 0:
+        raise HTTPException(status_code=422, detail='A valid claim number is required.')
+    user = request.session['user']
+    from scoped_mock_client import scoped_review, ScopedMockError
+    try:
+        return await scoped_review(claim_id, user['sub'], user['expires_at'])
+    except (ScopedMockError, OSError):
+        raise HTTPException(status_code=503, detail='Scoped mock sources are unavailable.') from None
 
 
 @app.get('/claims/{claim_id}/source', response_class=HTMLResponse)
@@ -527,7 +550,11 @@ def run_first_decision(claim_id: int):
         raise HTTPException(status_code=503, detail='First-decision processing is not enabled.')
     from first_decision import AssessmentError, assess_claim
     try:
-        return assess_claim(claim_id)
+        with workflow('first_decision', claim_id):
+            result = assess_claim(claim_id)
+            emit('assessment.saved', claim_id=claim_id, assessment_id=result['id'],
+                 recommendation=result['recommendation'])
+            return result
     except LookupError:
         raise HTTPException(status_code=404, detail='Claim not found.') from None
     except AssessmentError as exc:
