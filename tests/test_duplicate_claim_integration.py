@@ -7,6 +7,7 @@ import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from agent_test_fakes import fake_agent_response
 import psycopg
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
@@ -69,9 +70,9 @@ class FakeResponses:
     def __init__(self): self.request=None
     def parse(self,**kwargs):
         self.request=kwargs
-        return SimpleNamespace(status='completed',model='fake-duplicate-test',output_parsed=first_decision.EvidenceSummary(
-            findings=[first_decision.Finding(finding='The police report describes a collision.',sources=[
-                first_decision.EvidenceExcerpt(source_id=f'evidence:{evidence["id"]}',quote=evidence['evidence_description'])])],certainty_score=50))
+        finding = first_decision.Finding(finding='The police report describes a collision.', sources=[
+            first_decision.EvidenceExcerpt(source_id=f'evidence:{evidence["id"]}', quote=evidence['evidence_description'])])
+        return fake_agent_response(kwargs['text_format'], finding)
 
 fake=FakeResponses()
 result=first_decision.assess_claim(duplicate,client=SimpleNamespace(responses=fake))

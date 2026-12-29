@@ -30,4 +30,5 @@ sudo -n docker run --rm --network claim-copy-test-net -e PYTHONPATH=/app -e PGHO
   -e COGNITO_CLIENT_SECRET=fixture -e COGNITO_ISSUER=https://example.test -e COGNITO_DOMAIN=https://example.test \
   -e OPENAI_API_KEY=fixture -e OPENAI_MODEL=fixture \
   -v "$repo_dir/tests/test_cross_claim_copying_integration.py:/app/test_cross_claim_copying_integration.py:ro" \
+  -v "$repo_dir/tests/agent_test_fakes.py:/app/agent_test_fakes.py:ro" \
   "$test_image" python /app/test_cross_claim_copying_integration.py

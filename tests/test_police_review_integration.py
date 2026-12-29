@@ -6,6 +6,7 @@ import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from agent_test_fakes import fake_agent_response
 import psycopg
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
@@ -94,8 +95,8 @@ with psycopg.connect() as conn:
 class FakeResponses:
     def parse(self, **kwargs):
         self.input = json.loads(kwargs['input'][1]['content'])
-        return SimpleNamespace(status='completed', model='test', output_parsed=first_decision.EvidenceSummary(
-            findings=[first_decision.Finding(finding='The claimant describes stopping.', sources=[first_decision.EvidenceExcerpt(source_id=f'evidence:{nonpolice}', quote='I stopped at the stop sign')])], certainty_score=50))
+        finding = first_decision.Finding(finding='The claimant describes stopping.', sources=[first_decision.EvidenceExcerpt(source_id=f'evidence:{nonpolice}', quote='I stopped at the stop sign')])
+        return fake_agent_response(kwargs['text_format'], finding)
 
 fake=SimpleNamespace(responses=FakeResponses())
 result=first_decision.assess_claim(claim, client=fake)
@@ -169,6 +170,10 @@ assert f'/claims/{claim}/review-snapshots/{decision_snapshot}' in client.get(f'/
 assert 'claim information, assessment, evidence, or police review has changed' in client.get(f'/claims?claim_id={claim}').text
 assert client.post(final_url, headers={'Origin':origin}, json=payload).status_code == 409
 changed_payload=final_payload(claim,assessment_id,'do_not_cover')
+assert client.post(final_url, headers={'Origin':origin}, json=changed_payload).status_code == 409
+# A source change requires a new grounded assessment before the next final decision.
+updated=first_decision.assess_claim(claim, client=fake)
+changed_payload=final_payload(claim,updated['id'],'do_not_cover')
 assert client.post(final_url, headers={'Origin':origin}, json=changed_payload).status_code == 200
 with psycopg.connect() as conn:
     assert conn.execute('SELECT count(*) FROM claims.claim_final_decision WHERE claim_id=%s',(claim,)).fetchone()[0]==2

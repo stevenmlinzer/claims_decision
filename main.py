@@ -15,7 +15,7 @@ from police_review import (can_review, can_evaluate, is_police_report, report_fi
                            lock_claim_sources, save_review_sources)
 from psycopg.types.json import Jsonb
 from review_insights import summarize_decisions
-from first_decision import check_saved_findings
+from first_decision import check_saved_findings, check_saved_agents, assessment_sources
 from policy_link import current_confirmation, is_golden_claim, confirm_policy, PolicyLinkError
 from phrase_analysis import analyze_phrase, claim_source_text
 from first_decision import AssessmentError
@@ -217,7 +217,7 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                     damage = conn.execute('SELECT * FROM claims.claim_damage WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
                     documents = conn.execute('SELECT id, document_type, file_name, content_type, evidence_id, damage_id FROM claims.claim_document WHERE claim_id = %s ORDER BY id', (claim_id,)).fetchall()
-                    assessment = conn.execute('''SELECT id, recommendation, certainty_score, explanation, information_considered, assessed_at
+                    assessment = conn.execute('''SELECT id, recommendation, certainty_score, explanation, information_considered, missing_information, assessed_at
                         FROM claims.claim_assessment WHERE claim_id=%s ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
                     reports = claim_police_status(conn, claim_id)
                     final_history = conn.execute('''SELECT id, assessment_id, decision, reviewer_sub, reviewer_email,
@@ -230,9 +230,14 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                     queue = {'status': queue_status, 'history': queue_history,
                              'latest_event_id': latest_queue_event['id'] if latest_queue_event else None,
                              'can_review': can_review(request.session)}
-                    fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id)) if assessment else None
+                    source_fingerprint = claim_source_fingerprint(conn, claim_id) if assessment else None
+                    fingerprint = claim_review_fingerprint(assessment['id'], reports, source_fingerprint) if assessment else None
+                    info = (assessment['information_considered'] or {}) if assessment else {}
+                    current_version = info.get('assessment_version') in ('extractive-v2', 'four-agents-v1')
+                    current_sources = (info.get('assessment_version') != 'four-agents-v1'
+                                       or hmac.compare_digest(info.get('source_fingerprint', ''), source_fingerprint or ''))
                     final_review = {'assessment': assessment, 'reports': reports, 'history': final_history,
-                                    'assessment_current': bool(assessment and (assessment['information_considered'] or {}).get('assessment_version') == 'extractive-v2'),
+                                    'assessment_current': bool(assessment and current_version and current_sources),
                                     'fingerprint': fingerprint, 'can_review': can_review(request.session),
                                     'reports_approved': all(item['status'] == 'approved' for item in reports),
                                     'has_changed': bool(final_history and final_history[0]['review_fingerprint'] != fingerprint)}
@@ -240,10 +245,12 @@ def claims_page(request: Request, q: str = Query(default='', max_length=100),
                     final_review['policy_review_needed'] = bool((policy_confirmation and policy_confirmation['status']=='stale') or (assessment and (assessment['information_considered'] or {}).get('policy_confirmation_id') != expected_policy_id))
                     saved_findings = (assessment['information_considered'] or {}).get('findings', []) if assessment else []
                     source_docs = conn.execute('SELECT id, content_type, file_content FROM claims.claim_document WHERE claim_id=%s ORDER BY id', (claim_id,)).fetchall() if saved_findings else []
-                    policy_sources = {}
-                    if assessment and policy_confirmation and policy_confirmation['status']=='confirmed' and (assessment['information_considered'] or {}).get('policy_confirmation_id') == policy_confirmation['link']['id']:
-                        policy_sources[f"policy:{policy_confirmation['wording']['id']}"] = policy_confirmation['wording']['content']
-                    final_review['findings'] = check_saved_findings(saved_findings, evidence, source_docs, policy_sources)
+                    valid_confirmation = (policy_confirmation if assessment and policy_confirmation and policy_confirmation['status']=='confirmed'
+                                          and (assessment['information_considered'] or {}).get('policy_confirmation_id') == policy_confirmation['link']['id'] else None)
+                    scoped_sources = assessment_sources(selected, damage, evidence, [], valid_confirmation)
+                    final_review['findings'] = check_saved_findings(saved_findings, evidence, source_docs, scoped_sources)
+                    saved_agents = (assessment['information_considered'] or {}).get('agents') if assessment else None
+                    final_review['agents'] = check_saved_agents(saved_agents, evidence, source_docs, scoped_sources)
     except psycopg.Error:
         logger.exception('Unable to load claims backlog')
         raise HTTPException(status_code=503, detail='Database temporarily unavailable') from None
@@ -366,6 +373,21 @@ def _claim_record_source(request: Request, claim_id: int, record_id: int, kind: 
     if not item:
         raise HTTPException(status_code=404, detail='Source not found for this claim.')
     return templates.TemplateResponse(request=request,name='source_text.html',context={'title':f'{kind.title()} #{record_id} · Claim #{claim_id}', 'source_text':claim_source_text(item), 'notice':''})
+
+
+@app.get('/claims/{claim_id}/vehicle-policy/{policy_id}/source', response_class=HTMLResponse)
+def confirmed_vehicle_policy_source(request: Request, claim_id: int, policy_id: int):
+    try:
+        with psycopg.connect(connect_timeout=5, row_factory=dict_row, options='-c default_transaction_read_only=on') as conn:
+            claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
+            confirmation = current_confirmation(conn, claim) if claim else None
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Policy source unavailable.') from None
+    if not confirmation or confirmation['status'] != 'confirmed' or confirmation['policy']['id'] != policy_id:
+        raise HTTPException(status_code=404, detail='Confirmed policy not found for this claim.')
+    return templates.TemplateResponse(request=request, name='source_text.html', context={
+        'title':f'Confirmed vehicle policy #{policy_id} · Claim #{claim_id}',
+        'source_text':claim_source_text(confirmation['policy']), 'notice':'Policy values require human review.'})
 
 
 @app.get('/claims/{claim_id}/evidence/{record_id}/source-record', response_class=HTMLResponse)
@@ -601,7 +623,7 @@ def submit_final_decision(request: Request, claim_id: int, payload: FinalDecisio
                 ORDER BY assessed_at DESC, id DESC LIMIT 1''', (claim_id,)).fetchone()
             if not assessment or assessment['id'] != payload.assessment_id:
                 raise HTTPException(status_code=409, detail='The first-decision assessment changed or is missing. Reload and review the latest assessment.')
-            if (assessment['information_considered'] or {}).get('assessment_version') != 'extractive-v2':
+            if (assessment['information_considered'] or {}).get('assessment_version') not in ('extractive-v2', 'four-agents-v1'):
                 raise HTTPException(status_code=409, detail='This earlier assessment may contain unreliable coverage wording. Run a current first-decision assessment before recording a final decision.')
             full_claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
             confirmation = current_confirmation(conn,full_claim)
@@ -610,7 +632,11 @@ def submit_final_decision(request: Request, claim_id: int, payload: FinalDecisio
                 raise HTTPException(status_code=409, detail='The policy confirmation is stale or not reflected in the assessment. Confirm it and run first decision again.')
             source_evidence, source_documents = lock_claim_sources(conn, claim_id)
             reports = claim_police_status(conn, claim_id)
-            fingerprint = claim_review_fingerprint(assessment['id'], reports, claim_source_fingerprint(conn, claim_id))
+            source_fingerprint = claim_source_fingerprint(conn, claim_id)
+            if ((assessment['information_considered'] or {}).get('assessment_version') == 'four-agents-v1'
+                    and not hmac.compare_digest((assessment['information_considered'] or {}).get('source_fingerprint', ''), source_fingerprint)):
+                raise HTTPException(status_code=409, detail='The sources changed after the assessment. Run first decision again before recording a final decision.')
+            fingerprint = claim_review_fingerprint(assessment['id'], reports, source_fingerprint)
             if not hmac.compare_digest(fingerprint, payload.expected_fingerprint):
                 raise HTTPException(status_code=409, detail='The claim, assessment, or evidence changed. Reload and review the latest information.')
             if any(report['status'] != 'approved' for report in reports):
@@ -651,14 +677,16 @@ def latest_assessment(claim_id: int):
             if item:
                 saved_findings = (item['information_considered'] or {}).get('findings', [])
                 if saved_findings:
-                    source_evidence = conn.execute('SELECT id, evidence_description FROM claims.claim_evidence WHERE claim_id=%s', (claim_id,)).fetchall()
+                    source_evidence = conn.execute('SELECT * FROM claims.claim_evidence WHERE claim_id=%s', (claim_id,)).fetchall()
                     source_docs = conn.execute('SELECT id, content_type, file_content FROM claims.claim_document WHERE claim_id=%s', (claim_id,)).fetchall()
                     source_claim = conn.execute('SELECT * FROM claims.claim WHERE id=%s', (claim_id,)).fetchone()
                     confirmation = current_confirmation(conn,source_claim) if source_claim else None
-                    policy_sources = {}
-                    if confirmation and confirmation['status']=='confirmed' and (item['information_considered'] or {}).get('policy_confirmation_id') == confirmation['link']['id']:
-                        policy_sources[f"policy:{confirmation['wording']['id']}"] = confirmation['wording']['content']
-                    item['findings'] = check_saved_findings(saved_findings, source_evidence, source_docs, policy_sources)
+                    valid_confirmation = (confirmation if confirmation and confirmation['status']=='confirmed'
+                                          and (item['information_considered'] or {}).get('policy_confirmation_id') == confirmation['link']['id'] else None)
+                    source_damage = conn.execute('SELECT * FROM claims.claim_damage WHERE claim_id=%s ORDER BY id', (claim_id,)).fetchall()
+                    scoped_sources = assessment_sources(source_claim, source_damage, source_evidence, [], valid_confirmation) if source_claim else {}
+                    item['findings'] = check_saved_findings(saved_findings, source_evidence, source_docs, scoped_sources)
+                    item['agents'] = check_saved_agents((item['information_considered'] or {}).get('agents'), source_evidence, source_docs, scoped_sources)
                 else:
                     item['findings'] = []
     except psycopg.Error:

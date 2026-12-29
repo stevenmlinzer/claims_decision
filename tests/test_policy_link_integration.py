@@ -5,6 +5,7 @@ if os.getenv('PGHOST') != 'claim-review-test-db' or os.getenv('ALLOW_ISOLATED_PO
 import time
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
+from agent_test_fakes import fake_agent_response
 import psycopg
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
@@ -67,11 +68,17 @@ if not recent_queue or recent_queue['event_type']!='information_needed':
 assert 'findings' in to_strict_json_schema(phrase_analysis.PhraseAnswer)['properties']
 
 class FakeResponses:
+    def __init__(self): self.roles=[]
     def parse(self, **kwargs):
-        return SimpleNamespace(status='completed',model='test',output_parsed=first_decision.EvidenceSummary(
-            findings=[first_decision.Finding(finding='The test wording describes a deductible.', sources=[first_decision.EvidenceExcerpt(source_id=f'policy:{version["id"]}',quote='subject to policy exclusions and the deductible')])],certainty_score=50))
-assessment=first_decision.assess_claim(claim,client=SimpleNamespace(responses=FakeResponses()))
+        self.roles.append(kwargs['text_format'].__name__)
+        finding = first_decision.Finding(finding='The test wording describes a deductible.', sources=[first_decision.EvidenceExcerpt(source_id=f'policy:{version["id"]}',quote='subject to policy exclusions and the deductible')])
+        return fake_agent_response(kwargs['text_format'], finding)
+responses=FakeResponses()
+assessment=first_decision.assess_claim(claim,client=SimpleNamespace(responses=responses))
+assert responses.roles == ['IntakeOutput','CoverageOutput','AssessmentOutput','DraftOutput']
 assert assessment['policy_link_verified'] is True
+assert assessment['agents']['coverage_check']['findings'][0]['sources'][0]['source_id']==f'policy:{version["id"]}'
+assert assessment['agents']['coverage_check']['retrieved_clauses']
 assert assessment['findings'][0]['sources'][0]['source_id']==f'policy:{version["id"]}'
 page=client.get(f'/claims?claim_id={claim}')
 assert f'/policy-wording/{version["id"]}' in page.text

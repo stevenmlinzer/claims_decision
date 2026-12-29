@@ -1,3 +1,13 @@
+{% macro sourced_findings(items, claim_id) -%}
+  {% for finding in items %}
+    {% if finding.verified %}
+      <p>{{ finding.finding }}</p><ul>
+      {% for source in finding.sources %}{% set parts = source.source_id.split(':') %}
+        <li><a class="link" href="{% if parts[0] == 'policy' %}/policy-wording/{{ parts[1] }}{% elif parts[0] == 'claim' %}/claims/{{ claim_id }}/source{% elif parts[0] == 'damage' %}/claims/{{ claim_id }}/damage/{{ parts[1] }}/source-record{% elif parts[0] == 'evidence_record' %}/claims/{{ claim_id }}/evidence/{{ parts[1] }}/source-record{% elif parts[0] == 'vehicle_policy' %}/claims/{{ claim_id }}/vehicle-policy/{{ parts[1] }}/source{% else %}/claims/{{ claim_id }}/{{ 'evidence' if parts[0] == 'evidence' else 'documents' }}/{{ parts[1] }}{% endif %}">{{ source.source_id }}</a>: “{{ source.quote }}”</li>
+      {% endfor %}</ul>
+    {% else %}<p class="notice">A saved finding cannot be verified against this claim's current sources. Run first decision again or review manually.</p>{% endif %}
+  {% endfor %}
+{%- endmacro %}
 <!doctype html>
 <html lang="en">
   <head>
@@ -314,7 +324,7 @@
             >
               <strong>Claim #{{ claim.id }}</strong>
               <span class="muted">{{ {'information_needed':'More information needed','ready_for_review':'Ready for review','decided':'Decision recorded'}[claim.queue_status] }}</span>
-              <span class="muted" id="confidence-{{ claim.id }}">{% if claim.latest_confidence is not none %}First-decision confidence: {{ claim.latest_confidence }}/100{% if claim.latest_assessment_version != 'extractive-v2' %} · Earlier assessment{% endif %}{% else %}First-decision confidence: Not available{% endif %}</span>
+              <span class="muted" id="confidence-{{ claim.id }}">{% if claim.latest_confidence is not none %}First-decision confidence: {{ claim.latest_confidence }}/100{% if claim.latest_assessment_version not in ('extractive-v2', 'four-agents-v1') %} · Earlier assessment{% endif %}{% else %}First-decision confidence: Not available{% endif %}</span>
               <span class="muted">
                 {{ claim.claimant_first_name }} {{ claim.claimant_last_name }} ·
                 {{ claim.incident_city }}, {{ claim.incident_state }}
@@ -390,22 +400,36 @@
                   <strong>Confidence in preliminary recommendation: {{ final_review.assessment.certainty_score }}/100</strong></p>
                   {% if final_review.policy_review_needed %}<div class="notice">This assessment does not reflect the current policy confirmation. Confirm the policy if needed and run first decision again.</div>{% endif %}
                   <p class="muted">This is a subjective, uncalibrated estimate of confidence in the recommendation. For a referral, it is not the probability of coverage.</p>
+                  {% if final_review.assessment.missing_information %}<h5>Missing information and review needs</h5><ul>{% for item in final_review.assessment.missing_information %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
                   {% if final_review.findings %}
                     <h4>AI findings and sources</h4>
                     <p class="muted">The application checks that each quotation appears in a source for this claim. A reviewer must decide whether the quotation supports the finding and whether the source is reliable.</p>
-                    {% for finding in final_review.findings %}
-                      {% if finding.verified %}
-                        <p>{{ finding.finding }}</p>
-                        <ul>{% for source in finding.sources %}{% set parts = source.source_id.split(':') %}
-                          <li><a class="link" href="{% if parts[0] == 'policy' %}/policy-wording/{{ parts[1] }}{% else %}/claims/{{ selected.id }}/{{ 'evidence' if parts[0] == 'evidence' else 'documents' }}/{{ parts[1] }}{% endif %}">{{ source.source_id }}</a>: “{{ source.quote }}”</li>
-                        {% endfor %}</ul>
-                      {% else %}<p class="notice">A saved finding can no longer be verified against this claim's current sources. Run first decision again or review the source manually.</p>{% endif %}
-                    {% endfor %}
+                    {{ sourced_findings(final_review.findings, selected.id) }}
                   {% elif 'findings' not in final_review.assessment.information_considered %}
                     <p class="muted">This assessment predates sourced findings. Run first decision again to generate them.</p>
                   {% else %}<p class="muted">No sourced findings were available for this assessment.</p>{% endif %}
                 {% else %}<p>No saved first-decision assessment yet.</p>{% endif %}
               </div>
+              {% if final_review.agents %}
+              <div class="section" id="agent-review">
+                <h4>Four-agent review</h4>
+                <p class="muted">These are preliminary findings. Exact quotations are checked against current sources; a human must judge relevance and make the final decision.</p>
+                <h5>Document Intake</h5>
+                {% if final_review.agents.document_intake.findings %}{{ sourced_findings(final_review.agents.document_intake.findings, selected.id) }}{% else %}<p>No sourced facts were extracted.</p>{% endif %}
+                <h5>Coverage Check</h5>
+                {% if final_review.agents.coverage_check.status == 'missing_confirmed_policy' %}<p>No confirmed policy version was available for clause retrieval.</p>{% elif final_review.agents.coverage_check.findings %}{{ sourced_findings(final_review.agents.coverage_check.findings, selected.id) }}{% else %}<p>No sourced policy findings were returned; review the full policy.</p>{% endif %}
+                <h5>Claim Assessment</h5>
+                <p class="muted">Indicators are not determinations of fraud, injury, or total loss. The absence of a flag does not establish that none exists.</p>
+                {% if final_review.agents.claim_assessment.flags %}
+                  {% for flag in final_review.agents.claim_assessment.flags %}
+                    <strong>{{ {'fraud_indicator':'Possible fraud indicator', 'total_loss':'Potential total loss', 'injury':'Injury indicator'}.get(flag.category, 'Indicator for review') }}</strong>
+                    {{ sourced_findings([flag], selected.id) }}
+                  {% endfor %}
+                {% else %}<p>No indicators were identified in the supplied sources.</p>{% endif %}
+                <h5>Decision Draft</h5>
+                {% if final_review.agents.decision_draft.findings %}{{ sourced_findings(final_review.agents.decision_draft.findings, selected.id) }}{% else %}<p>No sourced draft findings were available.</p>{% endif %}
+              </div>
+              {% endif %}
               <div class="section">
                 <h4>Member verification</h4>
                 <div class="notice">
@@ -748,7 +772,7 @@
       }
       function showAssessment(element, data) {
         const label = {cover:'Cover', do_not_cover:'Flag for refusal', refer_for_human_review:'Refer for human review'}[data.recommendation] || data.recommendation;
-        const isLegacy = data.assessment_version !== 'extractive-v2';
+        const isLegacy = !['extractive-v2', 'four-agents-v1'].includes(data.assessment_version);
         const confidence = document.getElementById(`confidence-${data.claim_id}`);
         if (confidence) confidence.textContent = `First-decision confidence: ${data.certainty_score}/100${isLegacy ? ' · Earlier assessment' : ''}`;
         const warning = isLegacy ? 'Earlier assessment: its generated narrative may incorrectly claim that coverage was confirmed. No claim-to-policy link was verified. Treat it as unverified and rerun or review manually.\n\n' : '';
@@ -757,23 +781,34 @@
         const earlierExcerpts = data.findings && data.findings.length ? '' : `\n\nEarlier source excerpts (verify against source):\n${excerpts || 'None available'}`;
         const text = `${warning}${label}\n${data.rule_reason}\n\n${data.explanation}${legacyDetails}${earlierExcerpts}\n\nMissing information: ${(data.missing_information || []).join('; ') || 'None identified'}\nConfidence in preliminary recommendation: ${data.certainty_score}/100 (subjective, not calibrated)\n\nA human makes the final decision.`;
         showReferenceText(element, text, data.claim_id);
-        if (data.findings && data.findings.length) {
+        const flags = (data.agents && data.agents.claim_assessment && data.agents.claim_assessment.flags) || [];
+        const labels = {fraud_indicator:'Possible fraud indicator', total_loss:'Potential total loss', injury:'Injury indicator'};
+        const displayFindings = [...(data.findings || []), ...flags.map(flag => ({...flag,
+          finding: `${labels[flag.category] || 'Indicator for review'}: ${flag.finding}`,
+          verified: flag.verified !== false}))];
+        if (displayFindings.length) {
           const heading = document.createElement('p');
           heading.textContent = 'AI findings and checked quotations (the reviewer must judge whether each quotation supports the finding):';
           element.appendChild(heading);
-          for (const finding of data.findings) {
+          for (const finding of displayFindings) {
             const paragraph = document.createElement('p');
             if (!finding.verified) {
               paragraph.textContent = 'A saved finding can no longer be verified against this claim’s current sources. Run first decision again or review manually.';
             } else {
               paragraph.textContent = finding.finding;
               for (const source of finding.sources) {
-                const match = /^(evidence|document|policy):(\d+)$/.exec(source.source_id);
+                const match = /^(claim|damage|evidence|evidence_record|document|policy|vehicle_policy):(\d+)$/.exec(source.source_id);
                 if (!match) continue;
                 paragraph.appendChild(document.createElement('br'));
                 const link = document.createElement('a');
                 link.className = 'link';
-                link.href = match[1] === 'policy' ? `/policy-wording/${match[2]}` : `/claims/${encodeURIComponent(data.claim_id)}/${match[1] === 'evidence' ? 'evidence' : 'documents'}/${match[2]}`;
+                const base = `/claims/${encodeURIComponent(data.claim_id)}`;
+                link.href = match[1] === 'policy' ? `/policy-wording/${match[2]}` :
+                  match[1] === 'claim' ? `${base}/source` :
+                  match[1] === 'damage' ? `${base}/damage/${match[2]}/source-record` :
+                  match[1] === 'evidence_record' ? `${base}/evidence/${match[2]}/source-record` :
+                  match[1] === 'vehicle_policy' ? `${base}/vehicle-policy/${match[2]}/source` :
+                  `${base}/${match[1] === 'evidence' ? 'evidence' : 'documents'}/${match[2]}`;
                 link.textContent = source.source_id;
                 paragraph.appendChild(link);
                 paragraph.appendChild(document.createTextNode(`: “${source.quote}”`));

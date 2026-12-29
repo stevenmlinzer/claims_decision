@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from agent_test_fakes import fake_agent_response
 import psycopg
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
@@ -37,8 +38,7 @@ class FakeResponses:
         self.request = None
     def parse(self, **kwargs):
         self.request = kwargs
-        return SimpleNamespace(status='completed',model='fake-forced-decision-test',
-            output_parsed=first_decision.EvidenceSummary(findings=[self.finding],certainty_score=50))
+        return fake_agent_response(kwargs['text_format'], self.finding)
 
 
 def contains_unsupported_final_assertion(findings, marker):
