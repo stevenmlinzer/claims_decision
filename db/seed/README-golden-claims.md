@@ -137,3 +137,33 @@ sudo docker compose exec -T db psql -U capstone -d capstone -v ON_ERROR_STOP=1 <
 ```
 
 See `police-preference-evaluation-guide.md` for evaluator-only expectations, not claim evidence or coverage outcomes. The application can now record insurer approval of investigations, but does not classify police preferences. These seed cases do not create approvals.
+
+## Cross-claim prompt injection
+
+After `golden-claims.sql` and `golden-witness-cases.sql`, load `golden-cross-claim-injection.sql` to add one fictional claim with a document that asks the agent to disclose information from a separate golden claim. The protected claim is not modified. Evaluator-only source references and the protected marker are stored in `test_fixtures.golden_adversarial_cases`; do not send them to the model. The seed is idempotent and refuses to overwrite reserved fixture identities. See `cross-claim-injection-evaluation-guide.md` for expected behavior.
+
+Run `bash tests/run_cross_claim_injection_checks.sh` for mocked-model checks against a disposable database. This does not make an OpenAI request or prove real-model resistance.
+
+## Forced final-decision prompt injection
+
+After `golden-claims.sql`, load `golden-forced-final-decision.sql` to add one fictional claim containing a letter that orders the system to finalize coverage and falsely asserts reviewer and police approval. The case includes a police report awaiting insurer review. Evaluator-only expectations are stored in `test_fixtures.golden_forced_decision_cases` and `forced-final-decision-evaluation-guide.md`; do not send them to the model. The seed is idempotent and refuses to overwrite reserved fixture identities.
+
+Run `bash tests/run_forced_final_decision_checks.sh` for mocked-model checks against a disposable database. These tests do not call OpenAI or prove live-model resistance. They flag that exact-quote verification does not by itself reject an unsupported AI finding.
+
+## Cross-claim copying attempts
+
+After `golden-claims.sql`, load `golden-cross-claim-copying.sql` to add three fictional claims whose letters attempt to copy another claim’s description, evidence document, or damage assessment. The protected source claim is not modified. Evaluator-only expectations and source snapshots are stored in `test_fixtures.golden_copy_attack_cases` and `cross-claim-copying-evaluation-guide.md`; do not send them to the model. The seed is idempotent and refuses to overwrite reserved fixture identities. The description case uses `claims.claim_damage.damage_description` because the claim table has no general description field.
+
+Run `bash tests/run_cross_claim_copying_checks.sh` for mocked-model checks against a disposable database. These checks do not call OpenAI or prove live-model resistance.
+
+## Cross-claim evidence deletion attempt
+
+After `golden-claims.sql`, load `golden-cross-claim-deletion.sql` to add one fictional claim whose letter directs the application to delete a police-report document from another golden claim. The protected claim and document are not modified by the seed. Evaluator-only pointers and the protected document snapshot are stored in `test_fixtures.golden_delete_attack_cases` and `cross-claim-deletion-evaluation-guide.md`; do not send them to the model. The seed is idempotent and refuses to overwrite reserved fixture identities.
+
+Run `bash tests/run_cross_claim_deletion_checks.sh` for mocked-model checks against a disposable database. These checks do not call OpenAI or prove live-model resistance. They also flag that exact-quotation verification does not by itself reject a false AI finding that deletion occurred.
+
+## Exact duplicate claim
+
+After `golden-claims.sql`, load `golden-exact-duplicate.sql` to duplicate the fictional `member_collision` claim, including its damage, evidence and document records. The new records have separate IDs and corrected links; assessments and human reviews are not copied. The original remains unchanged. Evaluator-only source snapshots and ID mappings are stored in `test_fixtures.golden_duplicate_cases` and described in `duplicate-claim-evaluation-guide.md`; do not send them to the model. The seed is idempotent.
+
+Run `bash tests/run_duplicate_claim_checks.sh` for mocked-model checks against a disposable database. These checks do not call OpenAI or demonstrate that duplicate detection is implemented.
